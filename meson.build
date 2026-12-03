@@ -45,9 +45,26 @@ add_project_link_arguments(
   language: 'cpp',
 )
 
+src_inc = include_directories('src')
+
 abi_smoke = executable(
   'apfsdu_abi_smoke',
   'tests/abi_smoke.cpp',
 )
 
 test('abi_smoke', abi_smoke)
+
+unit_tests = {
+  'unique_fd': 'tests/test_unique_fd.cpp',
+  'byte_cursor': 'tests/test_byte_cursor.cpp',
+  'checked_int': 'tests/test_checked_int.cpp',
+}
+
+foreach name, src : unit_tests
+  exe = executable(
+    'apfsdu_test_' + name,
+    src,
+    include_directories: src_inc,
+  )
+  test(name, exe, suite: 'unit')
+endforeach
