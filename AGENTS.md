@@ -1,6 +1,6 @@
 # apfs-du
 
-`apfsdu` is an unprivileged, read-only macOS CLI that reports disk usage with hard-link-, clone- and snapshot-aware accounting. Where evidence runs out, it reports a bounded interval or `unavailable` instead of a guessed total. Status: design stage, pending Phase 0. There's no source tree yet.
+`apfsdu` is an unprivileged, read-only macOS CLI that reports disk usage with hard-link-, clone- and snapshot-aware accounting. Where evidence runs out, it reports a bounded interval or `unavailable` instead of a guessed total. Status: Phase 0 build foundation (`meson.build` and `tests/abi_smoke.cpp` exist); Phase 0 gates G1–G9 and the main `apfsdu` source tree are pending.
 
 ## The design doc is the spec
 
@@ -37,4 +37,4 @@ Upgrade a tag only once you have the evidence that tag requires.
 
 ## Code
 
-C++23 with Meson and Apple Clang, compiled directly against the macOS SDK headers, with zero runtime dependencies. Decode all wire buffers through the bounds-checked `ByteCursor` and hold descriptors in `UniqueFd` (§7). Once `meson.build` exists, it is the source of truth for build and test commands.
+C++23 with Meson and Apple Clang, compiled directly against the macOS SDK headers, with zero runtime dependencies. Decode all wire buffers through the bounds-checked `ByteCursor` and hold descriptors in `UniqueFd` (§7). [meson.build](meson.build) is the source of truth for build and test commands (`meson setup build && meson compile -C build && meson test -C build`).
