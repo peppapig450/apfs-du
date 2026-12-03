@@ -86,7 +86,7 @@ void test_pipe_lifecycle_and_move() {
 
         // Move construction
         UniqueFd r2(std::move(r));
-        CHECK(!r.valid());
+        CHECK(!r.valid());  // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
         CHECK(r.get() == -1);
         CHECK(r2.valid());
         CHECK(r2.get() == r_raw);
@@ -108,7 +108,7 @@ void test_pipe_lifecycle_and_move() {
         // Move assignment closes previous target descriptor
         r2 = std::move(w);
         CHECK(fd_is_closed(r_raw));
-        CHECK(!w.valid());
+        CHECK(!w.valid());  // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
         CHECK(r2.valid());
         CHECK(r2.get() == w_raw);
         CHECK(fd_is_open(w_raw));
@@ -156,7 +156,7 @@ void test_no_eintr_retry_and_errno_preserved() {
 
     errno = EACCES;
     {
-        BasicUniqueFd<fake_eintr_close> fd(17);
+        const BasicUniqueFd<fake_eintr_close> fd(17);
         CHECK(fd.valid());
         CHECK(fd.get() == 17);
     }
