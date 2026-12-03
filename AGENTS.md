@@ -38,3 +38,23 @@ Upgrade a tag only once you have the evidence that tag requires.
 ## Code
 
 C++23 with Meson and Apple Clang, compiled directly against the macOS SDK headers, with zero runtime dependencies. Decode all wire buffers through the bounds-checked `ByteCursor` and hold descriptors in `UniqueFd` (§7). [meson.build](meson.build) is the source of truth for build and test commands (`meson setup build && meson compile -C build && meson test -C build`).
+
+Always establish that a `std::expected` contains a value (`has_value()` or contextual Boolean conversion) before dereferencing it (`*exp` / `exp->`), or use monadic operations (`.and_then` / `.transform`). The configured `clang-tidy` version detects unchecked `std::optional` access but not unchecked `std::expected` access. Invalid dereferences therefore escape this static analysis check and trap at runtime under `_LIBCPP_HARDENING_MODE_EXTENSIVE`.
+
+## Formatting & Linting
+
+Before finishing C++ changes, format and lint using `.clang-format` and `.clang-tidy` (with `build/compile_commands.json` from `meson setup build`):
+
+1. **Format:** `clang-format -i <changed_files>`
+2. **Lint:**
+   - Only `.cpp` files changed: `run-clang-tidy -p build <changed_files>`
+   - Headers or `.clang-tidy` changed: `run-clang-tidy -p build`
+3. **Verify:** Re-run `meson compile -C build` (and `meson test -C build --suite unit` if applicable) to confirm zero warnings under `-Wall -Wextra -Werror`.
+
+### Handling `clang-tidy` Diagnostics
+
+- **Fix the code by default:** Treat diagnostics as real issues
+- **Suppressions are a last resort:** Use only at narrow, unavoidable boundaries (e.g., variadic C syscalls like `fcntl`/`openat`, Apple SDK macros, or low-level primitives in `src/core/`).
+  - Never use bare `// NOLINT`. Always use `// NOLINTNEXTLINE(exact-check-name) -- <concise justification>` (or tightly scoped `NOLINTBEGIN`/`NOLINTEND`).
+  - Never suppress `bugprone-*`, narrowing, overflow, or unchecked-access warnings without stating the invariant in the comment.
+  - Mention any `.clang-tidy` changes or added `NOLINT*` comments in your final summary.
