@@ -1,0 +1,53 @@
+# Base Style and Standard
+BasedOnStyle: Google
+Standard: Latest
+
+# Indentation
+IndentWidth: 4
+TabWidth: 4
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+IndentPPDirectives: BeforeHash
+
+# Line Length & General Formatting
+ColumnLimit: 100
+BreakBeforeBinaryOperators: NonAssignment
+PenaltyBreakBeforeFirstCallParameter: 1000
+
+# Bracing & Wrapping Behavior
+Cpp11BracedListStyle: true
+SpaceBeforeCpp11BracedList: false
+AllowAllParametersOfDeclarationOnNextLine: false
+AllowAllArgumentsOnNextLine: false
+BinPackParameters: false
+BinPackArguments: false
+AlignAfterOpenBracket: BlockIndent
+
+# Alignment
+AlignConsecutiveAssignments:
+  Enabled: true
+  AcrossEmptyLines: false
+  AcrossComments: false
+  AlignCompound: true
+AlignConsecutiveBitFields: Consecutive
+AlignConsecutiveDeclarations: None
+AlignConsecutiveShortCaseStatements:
+  Enabled: true
+  AcrossEmptyLines: false
+  AcrossComments: false
+  AlignCaseColons: true
+  AlignCaseArrows: true
+
+# Short Constructs
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortEnumsOnASingleLine: true
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortCaseExpressionOnASingleLine: true
+
+# Constructor & Inheritance Formatting
+BreakInheritanceList: BeforeComma
+PackConstructorInitializers: Never
+BreakConstructorInitializers: BeforeComma
+
+PointerAlignment: Left
+IncludeBlocks: Preserve
