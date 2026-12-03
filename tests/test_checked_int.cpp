@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <limits>
 #include <string>
 
@@ -132,16 +133,16 @@ void test_i128_arithmetic_and_conversions() {
 }
 
 void test_exact_decimal_formatting() {
-    constexpr uint64_t kPow2_53 = 1ULL << 53;  // 9007199254740992
+    constexpr uint64_t kTwoTo53 = 1ULL << 53;  // 9007199254740992
     constexpr uint64_t kU64Max  = std::numeric_limits<uint64_t>::max();
 
     // uint64_t (including > 2^53 precision boundary where IEEE-754 double loses 1 ULP)
     CHECK(format_decimal(uint64_t{0}) == "0");
     CHECK(format_decimal(uint64_t{1}) == "1");
     CHECK(format_decimal(uint64_t{42}) == "42");
-    CHECK(format_decimal(kPow2_53) == "9007199254740992");
-    CHECK(format_decimal(kPow2_53 + 1) == "9007199254740993");
-    CHECK(format_decimal(kPow2_53 + 3) == "9007199254740995");
+    CHECK(format_decimal(kTwoTo53) == "9007199254740992");
+    CHECK(format_decimal(kTwoTo53 + 1) == "9007199254740993");
+    CHECK(format_decimal(kTwoTo53 + 3) == "9007199254740995");
     CHECK(format_decimal(kU64Max) == "18446744073709551615");
 
     // u128
@@ -152,8 +153,8 @@ void test_exact_decimal_formatting() {
     CHECK(format_decimal(i128{0}) == "0");
     CHECK(format_decimal(i128{1}) == "1");
     CHECK(format_decimal(i128{-1}) == "-1");
-    CHECK(format_decimal(widen_i128(kPow2_53 + 1)) == "9007199254740993");
-    CHECK(format_decimal(-widen_i128(kPow2_53 + 1)) == "-9007199254740993");
+    CHECK(format_decimal(widen_i128(kTwoTo53 + 1)) == "9007199254740993");
+    CHECK(format_decimal(-widen_i128(kTwoTo53 + 1)) == "-9007199254740993");
     CHECK(format_decimal(kI128Max) == "170141183460469231731687303715884105727");
     CHECK(format_decimal(kI128Min + 1) == "-170141183460469231731687303715884105727");
     CHECK(format_decimal(kI128Min) == "-170141183460469231731687303715884105728");
@@ -162,8 +163,16 @@ void test_exact_decimal_formatting() {
 }  // namespace
 
 int main() {
-    test_u64_arithmetic();
-    test_i128_arithmetic_and_conversions();
-    test_exact_decimal_formatting();
-    return g_failures == 0 ? 0 : 1;
+    try {
+        test_u64_arithmetic();
+        test_i128_arithmetic_and_conversions();
+        test_exact_decimal_formatting();
+        return g_failures == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", e.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "UNHANDLED EXCEPTION\n");
+        return 1;
+    }
 }

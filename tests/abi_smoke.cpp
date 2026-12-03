@@ -311,7 +311,7 @@ checked_subspan(std::span<const std::byte> buffer, std::size_t offset, std::size
 
 std::expected<uint32_t, SliceError> sum_bytes(std::span<const std::byte> slice) {
     uint32_t total = 0;
-    for (std::byte b : slice) {
+    for (const std::byte b : slice) {
         total += std::to_integer<uint32_t>(b);
     }
     return total;
@@ -320,8 +320,8 @@ std::expected<uint32_t, SliceError> sum_bytes(std::span<const std::byte> slice) 
 }  // namespace
 
 int main() {
-    constexpr std::array<uint8_t, 8> raw{1, 2, 3, 4, 5, 6, 7, 8};
-    const std::span<const std::byte> bytes = std::as_bytes(std::span{raw});
+    constexpr std::array<uint8_t, 8> kRaw{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::span<const std::byte> bytes = std::as_bytes(std::span{kRaw});
 
     const auto valid = checked_subspan(bytes, 2, 4).and_then(sum_bytes);
     if (!valid.has_value() || *valid != (3u + 4u + 5u + 6u)) {

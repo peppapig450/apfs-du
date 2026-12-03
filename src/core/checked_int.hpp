@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <span>
 #include <string>
 
 namespace apfsdu {
@@ -126,7 +127,8 @@ template <typename Unsigned>
     if (negative) {
         buf[--idx] = '-';
     }
-    return std::string(buf.data() + idx, buf.size() - idx);
+    const std::span<const char> slice = std::span<const char>{buf}.subspan(idx);
+    return std::string(slice.data(), slice.size());
 }
 
 }  // namespace detail

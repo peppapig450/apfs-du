@@ -33,9 +33,21 @@ void test_unaligned_scalar_reads_and_bounds() {
     const uint64_t expected_u64 = 0x0102030405060708ULL;
     const uint32_t expected_u32 = 0xDEADBEEFU;
     const uint16_t expected_u16 = 0x1234U;
-    std::memcpy(buf.data() + 1, &expected_u64, sizeof(expected_u64));
-    std::memcpy(buf.data() + 9, &expected_u32, sizeof(expected_u32));
-    std::memcpy(buf.data() + 13, &expected_u16, sizeof(expected_u16));
+    std::memcpy(
+        std::span{buf}.subspan(1, sizeof(expected_u64)).data(),
+        &expected_u64,
+        sizeof(expected_u64)
+    );
+    std::memcpy(
+        std::span{buf}.subspan(9, sizeof(expected_u32)).data(),
+        &expected_u32,
+        sizeof(expected_u32)
+    );
+    std::memcpy(
+        std::span{buf}.subspan(13, sizeof(expected_u16)).data(),
+        &expected_u16,
+        sizeof(expected_u16)
+    );
 
     ByteCursor cursor(buf);
     CHECK(cursor.size() == 15);
@@ -150,10 +162,10 @@ void test_attrreference_signed_offset_slicing() {
         .attr_dataoffset = 12,  // 4 + 12 = 16
         .attr_length     = 5,
     };
-    std::memcpy(buf.data() + 4, &good_ref, sizeof(good_ref));
+    std::memcpy(std::span{buf}.subspan(4, sizeof(good_ref)).data(), &good_ref, sizeof(good_ref));
 
     const std::string_view payload = "hello";
-    std::memcpy(buf.data() + 16, payload.data(), payload.size());
+    std::memcpy(std::span{buf}.subspan(16, payload.size()).data(), payload.data(), payload.size());
 
     ByteCursor cursor(buf);
     CHECK(cursor.skip(4).has_value());
