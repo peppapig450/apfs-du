@@ -43,7 +43,7 @@ public:
             return std::unexpected(CursorError::out_of_bounds);
         }
         const std::span<const std::byte> src = buf_.subspan(pos_, sizeof(T));
-        T value;
+        T value{};
         std::memcpy(&value, src.data(), sizeof(T));
         pos_ += sizeof(T);
         return value;
