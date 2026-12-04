@@ -68,3 +68,18 @@ foreach name, src : unit_tests
   )
   test(name, exe, suite: 'unit')
 endforeach
+
+phase0_tools = {
+  'phase0_probe': 'tools/phase0/phase0_probe.cpp',
+  'clone_helper': 'tools/phase0/clone_helper.cpp',
+  'fstatfs_sampler': 'tools/phase0/fstatfs_sampler.cpp',
+  'setxattr_helper': 'tools/phase0/setxattr_helper.cpp',
+}
+
+foreach name, src : phase0_tools
+  executable(
+    name,
+    src,
+    include_directories: src_inc,
+  )
+endforeach
