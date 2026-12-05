@@ -7,7 +7,7 @@ Evidence tags follow §1 of the design doc:
 - `[UNVERIFIED — PHASE 0 GATE]` — required experiment not yet executed or incomplete; gate remains `OPEN`.
 
 > [!NOTE]
-> All entries in this initial baseline are **read-only host probes** on standard system paths (`/` and `/bin`). No `hdiutil` sparse-image mutations, CI runner checks, or user-directory scans have been executed yet.
+> All entries in this baseline are **read-only host probes** on standard system paths (`/`, `/bin`, `/System/Volumes/Data`, `/Applications`, `/Users`, `/System/Volumes/Data/Users`). No `hdiutil` sparse-image mutations, CI runner checks, or personal user-directory scans have been executed yet.
 
 ---
 
@@ -15,31 +15,32 @@ Evidence tags follow §1 of the design doc:
 
 | Field | Value |
 |---|---|
-| Date (local) | 2026-12-04 |
+| Date (local) | 2026-12-05 |
 | OS | macOS 26.5 (`BuildVersion 25F71`) |
 | Architecture | `arm64` |
-| Compiler | `Apple clang version 17.0.0 (clang-1700.6.4.2)` (`Target: arm64-apple-darwin25.5.0`) |
-| Linker | `ld64 1230.1` |
+| Toolchain Configuration | Command Line Tools via `--native-file apple-clt.ini` (`~/.local/share/meson/native/apple-clt.ini`) |
+| Compiler | `/Library/Developer/CommandLineTools/usr/bin/clang++` — `Apple clang version 21.0.0 (clang-2100.1.1.101)` (`Target: arm64-apple-darwin25.5.0`) |
+| Linker | `ld64 1267` (`/Library/Developer/CommandLineTools/usr/bin/ld`) |
 | Build System | Meson `1.12.1` (Ninja `1.13.2`) |
-| Active Xcode SDK (`xcrun --sdk macosx --show-sdk-version`) | `26.2` (`25C58`, `MacOSX26.2.sdk` under `/Applications/Xcode.app/Contents/Developer`) |
-| Mach-O Recorded SDK (`vtool -show-build`) | `26.5` (see note below) |
-| Source Revision | `66e19f7` (clean working tree prior to creating this ledger) |
+| CLT SDK (`DEVELOPER_DIR=/Library/Developer/CommandLineTools xcrun --show-sdk-version`) | `26.5` (`BuildVersion 25F70`, `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -> MacOSX26.5.sdk`) |
+| Mach-O Recorded SDK (`vtool -show-build`) | `26.5` (matches CLT SDK) |
+| Source Revision | `0e59114` (clean working tree prior to rewriting this ledger) |
 | Credentials | Unprivileged standard user (`uid=501`) |
-| Build Action | Recompiled stale `build/` via `meson compile -C build` (0 warnings under `-Wall -Wextra -Werror`) |
+| Build Action | Fresh CLT setup (`meson setup build --native-file apple-clt.ini`) and compile (`meson compile -C build`, 0 warnings under `-Wall -Wextra -Werror`) |
 
-**SDK resolution note:** Bare `xcrun --show-sdk-version` failed on this host with `SDK "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" cannot be located` because Command Line Tools SDK is not installed while `xcode-select -p` points to `/Applications/Xcode.app/Contents/Developer`. Querying `xcrun --sdk macosx --show-sdk-version` succeeded (`26.2`, build `25C58`). Because Meson did not pass an explicit `-isysroot`, `ld64` stamped `LC_BUILD_VERSION.sdk` as `26.5` (matching the host OS version).
+**SDK query note:** Bare `xcrun --show-sdk-version` fails on this host (`SDK "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" cannot be located`) because `xcode-select -p` points to `/Applications/Xcode.app/Contents/Developer`. The Meson native file `apple-clt.ini` avoids implicit Xcode discovery by pinning `/Library/Developer/CommandLineTools/usr/bin/clang++` and `-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`, and CLT SDK metadata is queried with `DEVELOPER_DIR=/Library/Developer/CommandLineTools`.
 
 ---
 
 ## 2. Mach-O & ABI Contract Verification
 
-`[EMPIRICALLY TESTED]` Target: `build/phase0_probe` (source revision `66e19f7`, built with `meson compile -C build`).
+`[EMPIRICALLY TESTED]` Target: `build/phase0_probe` (source revision `0e59114`, built with CLT Apple clang `21.0.0` + `MacOSX26.5.sdk`).
 
 | Check | Command | Observed Result | Outcome |
 |---|---|---|---|
 | Architecture | `lipo -archs build/phase0_probe` | `arm64` | **PASS** |
 | Linked Dylibs | `otool -L build/phase0_probe` | `/usr/lib/libc++.1.dylib` (compat 1.0.0, current 2100.43.0); `/usr/lib/libSystem.B.dylib` (compat 1.0.0, current 1356.0.0) | **PASS** (standard Apple system libraries only; zero private SPI or third-party dylibs) |
-| Build Version / Min OS | `vtool -show-build build/phase0_probe` | `LC_BUILD_VERSION`: `platform MACOS`, `minos 15.0`, `sdk 26.5`, `tool LD`, `version 1230.1` | **PASS** (`minos 15.0` confirmed; `sdk 26.5` vs Xcode SDK `26.2` noted above) |
+| Build Version / Min OS | `vtool -show-build build/phase0_probe` | `LC_BUILD_VERSION`: `platform MACOS`, `minos 15.0`, `sdk 26.5`, `tool LD`, `version 1267.0` | **PASS** (`minos 15.0` confirmed; `sdk 26.5` matches CLT `MacOSX26.5.sdk`) |
 
 ---
 
@@ -55,13 +56,13 @@ Evidence tags follow §1 of the design doc:
 | `f_fsid` | `0x01000013:0x00000019(16777235,25)` |
 | `f_bsize` | `4096` |
 | `f_blocks` | `59840624` |
-| `f_bfree` / `f_bavail` | `2998663` / `2998663` (`12282523648` bytes) |
+| `f_bfree` / `f_bavail` | `2855755` / `2855755` (`11697172480` bytes) |
 
 ---
 
 ## 4. Read-Only Host Baseline Observations (G1, G2, G5)
 
-All rows below are `[EMPIRICALLY TESTED]` from `./build/phase0_probe` (exit code `0`) on `macOS 26.5 (25F71)`, `arm64`, Xcode SDK `26.2 (25C58)` / Mach-O `sdk 26.5`, source revision `66e19f7`, credentials `uid=501`.
+All rows below are `[EMPIRICALLY TESTED]` from `./build/phase0_probe` (exit code `0`) on `macOS 26.5 (25F71)`, `arm64`, CLT SDK `26.5 (25F70)`, source revision `0e59114`, credentials `uid=501`.
 
 ### 4.1 G1 — Nonmaterialization and Atime Guards (Read-Only Setter/Readback)
 
@@ -122,16 +123,16 @@ Requested masks (`tools/phase0/phase0_probe.cpp`):
 
 ```text
 path=/
-monotonic_ns=2752230433885416
+monotonic_ns=2839966838561958
 f_bsize=4096
 f_blocks=59840624
-f_bfree=2998663
-f_bavail=2998663
+f_bfree=2855755
+f_bavail=2855755
 f_fsid=0x01000013:0x00000019(16777235,25)
 f_fstypename=apfs
 f_mntonname=/
-free_bytes=12282523648
-avail_bytes=12282523648
+free_bytes=11697172480
+avail_bytes=11697172480
 ```
 
 ### `./build/phase0_probe` (exit code `0`)
@@ -173,11 +174,11 @@ Per §11, no gate is signed off until all required host, disposable `hdiutil` im
 | Gate | Status | Completed in Read-Only Host Baseline | Remaining Open Work |
 |---|---|---|---|
 | **G1** — Nonmaterialization & atime | **OPEN** (host setter/readback PASS) | `[EMPIRICALLY TESTED]` Process- and thread-scope `setiopolicy_np`/`getiopolicy_np` (`MATERIALIZE_DATALESS_FILES_OFF`, `ATIME_UPDATES_OFF`) verified on main and worker thread before any path lookup (`uid=501`, macOS 26.5). | `[UNVERIFIED — PHASE 0 GATE]` Writable `hdiutil` sparse-image atime suppression vs. positive unguarded control; simulated guard-failure zero-lookup test; fail-closed `SF_DATALESS`/`EDEADLK` adapter unit tests; CI (`macos-15`, `macos-latest`). |
-| **G2** — Base ABI, enumeration & coverage | **OPEN** (host ABI + `/bin` baseline PASS) | `[EMPIRICALLY TESTED]` Mach-O `arm64`, `minos 15.0`, standard Apple dylibs only (`libc++.1`, `libSystem.B`); `getattrlist` and `getattrlistbulk` (`default` + `FSOPT_PACK_INVAL_ATTRS`) match on `/bin/ls` and 37-entry `/bin` bulk EOF. | `[UNVERIFIED — PHASE 0 GATE]` CI (`macos-15`, `macos-latest`) runs; buffer size sweep (16 B–1 MiB); files/dirs/symlinks/denied/vanished entries; non-APFS `hdiutil` HFS+J & ExFAT + mocked SMB/NFS; omitted-field & malformed-record injection under ASan/UBSan; immutable manifest verification. |
+| **G2** — Base ABI, enumeration & coverage | **OPEN** (host ABI + `/bin` baseline PASS) | `[EMPIRICALLY TESTED]` Mach-O `arm64`, `minos 15.0`, `sdk 26.5`, standard Apple dylibs only (`libc++.1`, `libSystem.B`); `getattrlist` and `getattrlistbulk` (`default` + `FSOPT_PACK_INVAL_ATTRS`) match on `/bin/ls` and 37-entry `/bin` bulk EOF. | `[UNVERIFIED — PHASE 0 GATE]` CI (`macos-15`, `macos-latest`) runs; buffer size sweep (16 B–1 MiB); files/dirs/symlinks/denied/vanished entries; non-APFS `hdiutil` HFS+J & ExFAT + mocked SMB/NFS; omitted-field & malformed-record injection under ASan/UBSan; immutable manifest verification. |
 | **G3** — Scope, allocation granularity & private-byte budget | **OPEN** | None (not run). | `[UNVERIFIED — PHASE 0 GATE]` All-fork/data/resource/private/`st_blocks` matrix on `hdiutil` APFS fixtures (plain, sparse, inline, compressed, xattr, fork-heavy, dataless), CoW/allocation granularity check (explaining E1's 16 KiB `PRIVATESIZE`), open-hold residuals, per-mask cost from G9. |
 | **G4** — Hard links, full & partial clones | **OPEN** | None (not run). | `[UNVERIFIED — PHASE 0 GATE]` `hdiutil` APFS link/clone/diverge/unlink/outside-peer matrix, edit-fraction & resource-only sweeps, full-stream admission controls, LCA/union oracle check under permuted order. |
 | **G5** — Boundaries, firmlinks, identity & races | **OPEN** (host identity & firmlink baseline PASS) | `[EMPIRICALLY TESTED]` Unpacked `REALDEVID`/`REALFSID` separates `/` (`16777235`) from `/System/Volumes/Data` (`16777233`) despite identical `st_dev=16777233`; `/Users` and `/System/Volumes/Data/Users` match as alias pair (`fileid=23248`); parent `getattrlistbulk("/")` detects `SF_FIRMLINK=1` on `/Applications` and `/Users` while `getattrlist(NOFOLLOW)` does not. | `[UNVERIFIED — PHASE 0 GATE]` Default & crossing scans on nested `hdiutil` image and same-inode-number different-volume fixtures; directory replacement races, stale IDs, duplicate cursor restart, `chmod 000` ACL/mode denial, ancestor errno propagation. |
 | **G6** — Selective extent mapping | **OPEN** | None (not run). | `[UNVERIFIED — PHASE 0 GATE]` `F_LOG2PHYS_EXT` ABI/offset/hole/clone/race/FIFO safety and benchmark utility matrix. |
 | **G7** — Pins/holds & snapshot visibility | **OPEN** | None (not run). | `[UNVERIFIED — PHASE 0 GATE]` `fs_snapshot_list` to EOF (root, nonroot FD, denied user) and open-hold unlink-until-close on `hdiutil` images. |
 | **G8** — Directory stats, Foundation, SPI & invalidation | **OPEN** | None (not run). | `[UNVERIFIED — PHASE 0 GATE]` SDK header/export audit, `dirstat` / `GENCOUNT` invalidation matrix on `hdiutil` fixtures. |
-| **G9** — Quantitative acquisition & distribution baseline | **OPEN** (Mach-O import check PASS) | `[EMPIRICALLY TESTED]` Clean import list (`libc++.1.dylib`, `libSystem.B.dylib`) and `minos 15.0` on `phase0_probe`. | `[UNVERIFIED — PHASE 0 GATE]` §10 cold/warm 100k+ bulk/rich/single/mapping trajectories, mask hit rates, syscall counts, and ≤1.25× budget check. |
+| **G9** — Quantitative acquisition & distribution baseline | **OPEN** (Mach-O import check PASS) | `[EMPIRICALLY TESTED]` Clean import list (`libc++.1.dylib`, `libSystem.B.dylib`), `minos 15.0`, and `sdk 26.5` on `phase0_probe`. | `[UNVERIFIED — PHASE 0 GATE]` §10 cold/warm 100k+ bulk/rich/single/mapping trajectories, mask hit rates, syscall counts, and ≤1.25× budget check. |
