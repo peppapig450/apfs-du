@@ -24,9 +24,9 @@ Evidence tags follow §1 of the design doc:
 | Build System | Meson `1.12.1` (Ninja `1.13.2`) |
 | CLT SDK (`DEVELOPER_DIR=/Library/Developer/CommandLineTools xcrun --show-sdk-version`) | `26.5` (`BuildVersion 25F70`, `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -> MacOSX26.5.sdk`) |
 | Mach-O Recorded SDK (`vtool -show-build`) | `26.5` (matches CLT SDK) |
-| Source Revision | `a0a7161` (dirty working tree: untracked `scripts/verify_phase0_gate.py`; tracked C++/build/test files clean) |
+| Source Revision | `133ff64` (clean working tree prior to updating this ledger) |
 | Credentials | Unprivileged standard user (`uid=501`) |
-| Build Action | Verified up-to-date CLT build (`meson compile -C build`, `ninja: no work to do.`, configured with `--native-file apple-clt.ini`, 0 warnings under `-Wall -Wextra -Werror`) |
+| Build Action | Compiled CLT build (`meson compile -C build`, 0 warnings under `-Wall -Wextra -Wpedantic -Werror`, configured with `--native-file apple-clt.ini`) and verified via `scripts/verify_phase0_gate.py` (default + ASan/UBSan, `clang-format`, `run-clang-tidy`) |
 
 **SDK query note:** Bare `xcrun --show-sdk-version` fails on this host (`SDK "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" cannot be located`) because `xcode-select -p` points to `/Applications/Xcode.app/Contents/Developer`. The Meson native file `apple-clt.ini` avoids implicit Xcode discovery by pinning `/Library/Developer/CommandLineTools/usr/bin/clang++` and `-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`, and CLT SDK metadata is queried with `DEVELOPER_DIR=/Library/Developer/CommandLineTools`.
 
@@ -34,7 +34,7 @@ Evidence tags follow §1 of the design doc:
 
 ## 2. Mach-O & ABI Contract Verification
 
-`[EMPIRICALLY TESTED]` Target: `build/phase0_probe` (source revision `a0a7161`, built with CLT Apple clang `21.0.0` + `MacOSX26.5.sdk`).
+`[EMPIRICALLY TESTED]` Target: `build/phase0_probe` (source revision `133ff64`, built with CLT Apple clang `21.0.0` + `MacOSX26.5.sdk`).
 
 | Check | Command | Observed Result | Outcome |
 |---|---|---|---|
@@ -56,13 +56,13 @@ Evidence tags follow §1 of the design doc:
 | `f_fsid` | `0x01000013:0x0000001a(16777235,26)` |
 | `f_bsize` | `4096` |
 | `f_blocks` | `59840624` |
-| `f_bfree` / `f_bavail` | `2942120` / `2942120` (`12050923520` bytes) |
+| `f_bfree` / `f_bavail` | `3531543` / `3531543` (`14465200128` bytes) |
 
 ---
 
 ## 4. Read-Only Host Baseline Observations (G1, G2, G5)
 
-All rows below are `[EMPIRICALLY TESTED]` from `./build/phase0_probe` (exit code `0`) on `macOS 26.7.3 (25G342)`, `arm64`, CLT SDK `26.5 (25F70)`, source revision `a0a7161`, credentials `uid=501`.
+All rows below are `[EMPIRICALLY TESTED]` from `./build/phase0_probe` (exit code `0`) on `macOS 26.7.3 (25G342)`, `arm64`, CLT SDK `26.5 (25F70)`, source revision `133ff64`, credentials `uid=501`.
 
 ### 4.1 G1 — Nonmaterialization and Atime Guards (Read-Only Setter/Readback)
 
@@ -76,20 +76,20 @@ All rows below are `[EMPIRICALLY TESTED]` from `./build/phase0_probe` (exit code
 ### 4.2 G2 — Base ABI, Enumeration and Wire Layout (Read-Only System Volume Sample)
 
 Requested masks (`tools/phase0/phase0_probe.cpp`):
-- **Single (`single_req`):** `cmn=0x82040009` (`RETURNED_ATTRS | NAME | OBJTYPE | FLAGS | FILEID`), `dir=0x00000010` (`DIR_MOUNTSTATUS`), `file=0x00000007` (`LINKCOUNT | TOTALSIZE | ALLOCSIZE`), `ext=0x000013c8` (`PRIVATESIZE | REALDEVID | REALFSID | CLONEID | EXT_FLAGS | CLONE_REFCNT`), options `FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW` (+ `FSOPT_PACK_INVAL_ATTRS` in `pack_inval`).
+- **Single (`single_req`):** `cmn=0x82040009` (`RETURNED_ATTRS | NAME | OBJTYPE | FLAGS | FILEID`), `dir=0x00000004` (`DIR_MOUNTSTATUS`), `file=0x00000007` (`LINKCOUNT | TOTALSIZE | ALLOCSIZE`), `ext=0x000013c8` (`PRIVATESIZE | REALDEVID | REALFSID | CLONEID | EXT_FLAGS | CLONE_REFCNT`), options `FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW` (+ `FSOPT_PACK_INVAL_ATTRS` in `pack_inval`).
 - **Bulk (`bulk_req`):** `single_req` with `cmn |= ATTR_CMN_ERROR` (`cmn=0xa2040009`), options `FSOPT_ATTR_CMN_EXTENDED` (+ `FSOPT_PACK_INVAL_ATTRS` in `pack_inval`).
 
 | Case | Mount / Target | Acquisition Path | Requested Mask (`cmn,dir,file,ext`) | Returned Mask (`cmn,dir,file,ext`) | Decoded Values / `errno` | Outcome |
 |---|---|---|---|---|---|---|
-| G2-host-1 | APFS `/` · `/bin/ls` (`VREG`) | `getattrlist` (`default`) | `0x82040009, 0x00000010, 0x00000007, 0x000013c8` | `0x82040009, 0x00000000, 0x00000007, 0x000013c8` | `rec_len=112`, `name=ls`, `objtype=1`, `flags=0x00080020`, `fileid=1152921500312571398`, `total=154208`, `alloc=40960`, `priv=0`, `err=none` | **PASS** |
-| G2-host-2 | APFS `/` · `/bin/ls` (`VREG`) | `getattrlist` (`FSOPT_PACK_INVAL_ATTRS`) | `0x82040009, 0x00000010, 0x00000007, 0x000013c8` | `0x82040009, 0x00000000, 0x00000007, 0x000013c8` | Identical to G2-host-1 (`rec_len=112`); `records_match == true` | **PASS** |
-| G2-host-3 | APFS `/` · `/bin` → `ls` (`VREG`) | `getattrlistbulk` (`default`, 64 KiB buf) | `0xa2040009, 0x00000010, 0x00000007, 0x000013c8` | `0x82040009, 0x00000000, 0x00000007, 0x000013c8` | `rec_len=120`, 37 entries in 1 batch to EOF; all decoded fields match G2-host-1; `ATTR_CMN_ERROR` omitted when error=0 (`err=none`) | **PASS** |
-| G2-host-4 | APFS `/` · `/bin` → `ls` (`VREG`) | `getattrlistbulk` (`FSOPT_PACK_INVAL_ATTRS`, 64 KiB buf) | `0xa2040009, 0x00000010, 0x00000007, 0x000013c8` | `0xa2040009, 0x00000000, 0x00000007, 0x000013c8` | `rec_len=120`, 37 entries in 1 batch to EOF; all decoded fields match G2-host-3; `ATTR_CMN_ERROR` bit set with `err=0` | **PASS** |
+| G2-host-1 | APFS `/` · `/bin/ls` (`VREG`) | `getattrlist` (`default`) | `0x82040009, 0x00000004, 0x00000007, 0x000013c8` | `0x82040009, 0x00000000, 0x00000007, 0x000013c8` | `rec_len=112`, `name=ls`, `objtype=1`, `flags=0x00080020`, `fileid=1152921500312571398`, `total=154208`, `alloc=40960`, `priv=0`, `err=none` | **PASS** |
+| G2-host-2 | APFS `/` · `/bin/ls` (`VREG`) | `getattrlist` (`FSOPT_PACK_INVAL_ATTRS`) | `0x82040009, 0x00000004, 0x00000007, 0x000013c8` | `0x82040009, 0x00000000, 0x00000007, 0x000013c8` | Identical to G2-host-1 (`rec_len=112`); `records_match == true` | **PASS** |
+| G2-host-3 | APFS `/` · `/bin` → `ls` (`VREG`) | `getattrlistbulk` (`default`, 64 KiB buf) | `0xa2040009, 0x00000004, 0x00000007, 0x000013c8` | `0x82040009, 0x00000000, 0x00000007, 0x000013c8` | `rec_len=120`, 37 entries in 1 batch to EOF; all decoded fields match G2-host-1; `ATTR_CMN_ERROR` omitted when error=0 (`err=none`) | **PASS** |
+| G2-host-4 | APFS `/` · `/bin` → `ls` (`VREG`) | `getattrlistbulk` (`FSOPT_PACK_INVAL_ATTRS`, 64 KiB buf) | `0xa2040009, 0x00000004, 0x00000007, 0x000013c8` | `0xa2040009, 0x00000000, 0x00000007, 0x000013c8` | `rec_len=120`, 37 entries in 1 batch to EOF; all decoded fields match G2-host-3; `ATTR_CMN_ERROR` bit set with `err=0` | **PASS** |
 
 **Key G2 observations:**
 - Single and bulk wire decoders (`ByteCursor`) agreed on every decoded field for `/bin/ls` across both `default` and `FSOPT_PACK_INVAL_ATTRS` layouts.
-- Under `getattrlistbulk` + `FSOPT_PACK_INVAL_ATTRS`, the kernel sets `ATTR_CMN_ERROR` (`0x20000000`) in `returned.commonattr` with value `0` even when no entry error occurred, whereas `default` omits `ATTR_CMN_ERROR` when `error == 0`.
-- `ATTR_DIR_MOUNTSTATUS` (`0x00000010`) was cleanly omitted in `returned.dirattr` (`0x00000000`) for regular file `/bin/ls`.
+- Under `getattrlistbulk` + `FSOPT_PACK_INVAL_ATTRS`, the kernel sets `ATTR_CMN_ERROR` (`0x20000000`) in `returned.commonattr` with value `0` even when no entry error occurred, whereas `default` omits `ATTR_CMN_ERROR` when `error == 0` while still reserving 4 bytes in `rec_len` (leaving a 4-byte gap between decoded fixed fields and `ATTR_CMN_NAME` variable data).
+- `ATTR_DIR_MOUNTSTATUS` (`0x00000004`) was cleanly omitted in `returned.dirattr` (`0x00000000`) for regular file `/bin/ls`.
 - `/bin/ls` on the sealed System volume reported `total=154208`, `alloc=40960` (`UF_COMPRESSED` set in `flags=0x00080020`), and `priv=0`.
 
 ### 4.3 G5 — Volume Identity (`REALDEVID`/`REALFSID`) and Firmlink Detection (Read-Only Host Boot Volume Group)
@@ -123,16 +123,16 @@ Requested masks (`tools/phase0/phase0_probe.cpp`):
 
 ```text
 path=/
-monotonic_ns=601388361014375
+monotonic_ns=623803410231291
 f_bsize=4096
 f_blocks=59840624
-f_bfree=2942120
-f_bavail=2942120
+f_bfree=3531543
+f_bavail=3531543
 f_fsid=0x01000013:0x0000001a(16777235,26)
 f_fstypename=apfs
 f_mntonname=/
-free_bytes=12050923520
-avail_bytes=12050923520
+free_bytes=14465200128
+avail_bytes=14465200128
 ```
 
 ### `./build/phase0_probe` (exit code `0`)
