@@ -34,6 +34,9 @@ public:
         return buf_.subspan(pos_);
     }
 
+    // T must match the native ABI layout of the field being read.
+    // Every bit pattern must represent a valid value of T.
+    // Trivial copyability alone does not guarantee this.
     template <typename T>
         requires(
             std::is_trivially_copyable_v<T> && !std::is_pointer_v<T> && !std::is_reference_v<T>
