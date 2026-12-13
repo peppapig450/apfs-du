@@ -45,7 +45,8 @@ add_project_link_arguments(
   language: 'cpp',
 )
 
-src_inc = include_directories('src')
+src_inc   = include_directories('src')
+tools_inc = include_directories('tools')
 
 abi_smoke = executable(
   'apfsdu_abi_smoke',
@@ -69,6 +70,19 @@ foreach name, src : unit_tests
   test(name, exe, suite: 'unit')
 endforeach
 
+phase0_unit_tests = {
+  'phase0_g2_decoder': 'tests/test_phase0_g2_decoder.cpp',
+}
+
+foreach name, src : phase0_unit_tests
+  exe = executable(
+    'apfsdu_test_' + name,
+    src,
+    include_directories: [src_inc, tools_inc],
+  )
+  test(name, exe, suite: 'unit')
+endforeach
+
 phase0_tools = {
   'phase0_probe': 'tools/phase0/phase0_probe.cpp',
   'clone_helper': 'tools/phase0/clone_helper.cpp',
@@ -80,6 +94,6 @@ foreach name, src : phase0_tools
   executable(
     name,
     src,
-    include_directories: src_inc,
+    include_directories: [src_inc, tools_inc],
   )
 endforeach
