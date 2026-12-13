@@ -224,6 +224,33 @@ void test_attrreference_signed_offset_slicing() {
     const auto short_read = short_cursor.read_attrref_slice();
     CHECK(!short_read.has_value() && short_read.error() == CursorError::out_of_bounds);
     CHECK(short_cursor.position() == 0);
+
+    // Unaligned attr_dataoffset (must be a multiple of 4 per getattrlist(2))
+    const attrreference_t unaligned_pos_ref{
+        .attr_dataoffset = 9,
+        .attr_length     = 2,
+    };
+    const auto unaligned_slice = cursor.slice_attrref(4, unaligned_pos_ref);
+    CHECK(
+        !unaligned_slice.has_value() && unaligned_slice.error() == CursorError::invalid_alignment
+    );
+
+    const attrreference_t unaligned_neg_ref{
+        .attr_dataoffset = -2,
+        .attr_length     = 2,
+    };
+    const auto unaligned_neg_slice = cursor.slice_attrref(4, unaligned_neg_ref);
+    CHECK(
+        !unaligned_neg_slice.has_value()
+        && unaligned_neg_slice.error() == CursorError::invalid_alignment
+    );
+
+    std::array<std::byte, 16> unaligned_buf{};
+    std::memcpy(unaligned_buf.data(), &unaligned_pos_ref, sizeof(unaligned_pos_ref));
+    ByteCursor unaligned_cursor(unaligned_buf);
+    const auto unaligned_read = unaligned_cursor.read_attrref_slice();
+    CHECK(!unaligned_read.has_value() && unaligned_read.error() == CursorError::invalid_alignment);
+    CHECK(unaligned_cursor.position() == 0);
 }
 
 }  // namespace
