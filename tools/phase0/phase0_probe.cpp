@@ -314,11 +314,41 @@ std::expected<DecodedAttrRecord, DecodeError> decode_attr_record(
         return std::unexpected(r.error());
     }
 
+    std::size_t name_ref_offset = 0;
+    std::optional<attrreference_t> name_ref;
     if ((cmn_pack & ATTR_CMN_NAME) != 0) {
         if ((rec_cur.position() % 4) != 0) {
             return std::unexpected(DecodeError{"unaligned cursor before ATTR_CMN_NAME"});
         }
-        const auto name_slice = rec_cur.read_attrref_slice();
+        if ((out.returned.commonattr & ATTR_CMN_NAME) != 0) {
+            name_ref_offset      = rec_cur.position();
+            const auto ref_value = rec_cur.read<attrreference_t>();
+            if (!ref_value.has_value()) {
+                return std::unexpected(
+                    DecodeError{std::format(
+                        "failed reading ATTR_CMN_NAME: {}",
+                        cursor_error_str(ref_value.error())
+                    )}
+                );
+            }
+            name_ref = *ref_value;
+        } else if (
+            const auto skipped = rec_cur.skip(sizeof(attrreference_t)); !skipped.has_value()
+        ) {
+            return std::unexpected(
+                DecodeError{std::format(
+                    "failed skipping ATTR_CMN_NAME placeholder: {}",
+                    cursor_error_str(skipped.error())
+                )}
+            );
+        }
+    }
+
+    const auto resolve_name = [&](std::size_t fixed_end) -> std::expected<void, DecodeError> {
+        if (!name_ref.has_value()) {
+            return {};
+        }
+        const auto name_slice = rec_cur.slice_attrref(name_ref_offset, *name_ref);
         if (!name_slice.has_value()) {
             return std::unexpected(
                 DecodeError{std::format(
@@ -327,13 +357,45 @@ std::expected<DecodedAttrRecord, DecodeError> decode_attr_record(
                 )}
             );
         }
-        if ((out.returned.commonattr & ATTR_CMN_NAME) != 0) {
-            const auto decoded = decode_cstr_name(*name_slice);
-            if (!decoded.has_value()) {
-                return std::unexpected(decoded.error());
-            }
-            out.name = *decoded;
+        // Variable data must not overlap the header or decoded fixed fields.
+        // Note: target > fixed_end is valid (e.g., default getattrlistbulk leaves a
+        // 4-byte gap for an omitted ATTR_CMN_ERROR slot, and error records can leave
+        // trailing fixed placeholders).
+        if (name_ref->attr_dataoffset < 0) {
+            return std::unexpected(
+                DecodeError{std::format(
+                    "ATTR_CMN_NAME negative offset {} overlaps fixed area",
+                    name_ref->attr_dataoffset
+                )}
+            );
         }
+        const std::size_t target =
+            name_ref_offset + static_cast<std::size_t>(name_ref->attr_dataoffset);
+        if (target < fixed_end) {
+            return std::unexpected(
+                DecodeError{std::format(
+                    "ATTR_CMN_NAME target {} precedes fixed area end {}",
+                    target,
+                    fixed_end
+                )}
+            );
+        }
+        const auto decoded = decode_cstr_name(*name_slice);
+        if (!decoded.has_value()) {
+            return std::unexpected(decoded.error());
+        }
+        out.name = *decoded;
+        return {};
+    };
+
+    // Per getattrlistbulk(2) and XNU get_error_attributes(), a non-zero per-entry
+    // ATTR_CMN_ERROR record may omit ATTR_CMN_OBJTYPE and other fields; surface the
+    // error (and name, if returned) before selecting a directory or file layout.
+    if (out.entry_error.has_value() && *out.entry_error != 0) {
+        if (const auto r = resolve_name(rec_cur.position()); !r.has_value()) {
+            return std::unexpected(r.error());
+        }
+        return out;
     }
 
     if (const auto r = decode_field(
@@ -372,6 +434,14 @@ std::expected<DecodedAttrRecord, DecodeError> decode_attr_record(
 
     // In XNU vfs_attrlist, dirattr is only packed for VDIR objects and fileattr
     // is only packed for non-VDIR objects, even under FSOPT_PACK_INVAL_ATTRS.
+    if (pack_inval && (req.dirattr != 0 || req.fileattr != 0) && !out.objtype.has_value()) {
+        return std::unexpected(
+            DecodeError{std::format(
+                "missing ATTR_CMN_OBJTYPE in pack_inval mode (ret.cmn=0x{:08x})",
+                out.returned.commonattr
+            )}
+        );
+    }
     const bool is_dir           = out.objtype.has_value() && (*out.objtype == VDIR);
     const attrgroup_t dir_pack  = (pack_inval && is_dir) ? req.dirattr : out.returned.dirattr;
     const attrgroup_t file_pack = (pack_inval && !is_dir) ? req.fileattr : out.returned.fileattr;
@@ -489,6 +559,10 @@ std::expected<DecodedAttrRecord, DecodeError> decode_attr_record(
             "ATTR_CMNEXT_CLONE_REFCNT"
         );
         !r.has_value()) {
+        return std::unexpected(r.error());
+    }
+
+    if (const auto r = resolve_name(rec_cur.position()); !r.has_value()) {
         return std::unexpected(r.error());
     }
 
