@@ -18,6 +18,61 @@
 
 If code needs to depart from the doc, update the doc in the same commit so the two stay in agreement.
 
+## Engineering judgment & phase boundaries
+
+Apply the design according to the current implementation phase. Sections
+describing production architecture establish requirements for the eventual
+application. References to Phase 0 gates identify empirical dependencies
+and do not automatically make the surrounding production architecture a
+Phase 0 deliverable.
+
+Use §11 to determine the acceptance criteria for the current phase.
+Consult other sections for the contracts, assumptions and experimental
+requirements relevant to those criteria.
+
+Prefer the smallest implementation that satisfies the applicable
+requirements. Avoid speculative hardening, premature abstractions and
+infrastructure for hypothetical future requirements.
+
+When identifying a defect, distinguish between:
+
+- A demonstrated correctness issue in an existing execution path.
+- A violation of an applicable documented contract.
+- An unverified assumption requiring investigation.
+- A limitation of the current implementation phase.
+- An optional improvement.
+
+Establish the relevant failure mechanism and consequences before
+recommending changes. Do not classify absent future functionality or
+hypothetical misuse as an existing defect.
+
+### Phase 0 investigative utilities
+
+Utilities under `tools/phase0/` exist to collect empirical evidence and
+have no intended reuse in the production application unless explicitly
+documented otherwise.
+
+Evaluate proposed changes according to whether they:
+
+- Prevent incorrect observations or misleading evidence.
+- Correctly process legitimate kernel responses.
+- Preserve memory safety and applicable project invariants.
+- Satisfy an explicit Phase 0 acceptance criterion.
+
+Distinguish malformed synthetic inputs from realistic kernel behavior.
+Synthetic tests establish the properties exercised by those tests.
+They do not establish that the kernel produces the corresponding input.
+
+Prefer recording unexpected observations over rejecting them based on
+unverified assumptions. If an unexpected response prevents safe or
+unambiguous decoding, preserve the available evidence and report the
+limitation without guessing.
+
+Production-specific validation, recovery policies and architectural
+abstractions may be deferred to their designated implementation phase
+unless necessary to establish Phase 0 evidence.
+
+These distinctions do not relax the safety invariants below.
 ## Invariants
 
 - **Fail closed** on materialization: set and read back `MATERIALIZE_DATALESS_FILES_OFF` and `ATIME_UPDATES_OFF` for the process and for every I/O thread before its first path lookup. If the guard can't be established, refuse the scan. Retries keep the guard as strict as it was.
