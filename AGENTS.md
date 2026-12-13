@@ -1,6 +1,6 @@
 # apfs-du
 
-`apfsdu` is an unprivileged, read-only macOS CLI that reports disk usage with hard-link-, clone- and snapshot-aware accounting. Where evidence runs out, it reports a bounded interval or `unavailable` instead of a guessed total. Status: Phase 0 build foundation (`meson.build` and `tests/abi_smoke.cpp` exist); Phase 0 gates G1–G9 and the main `apfsdu` source tree are pending.
+`apfsdu` is an unprivileged, read-only macOS CLI that reports disk usage with hard-link-, clone- and snapshot-aware accounting. Where evidence runs out, it reports a bounded interval or `unavailable` instead of a guessed total. Status: Phase 0 foundation implemented, including core primitives, ABI verification, investigative utilities, and deterministic verification tooling. Preliminary host evidence for G1, G2, and G5 is recorded in the Phase 0 evidence ledger. All gates G1–G9 remain open. Production application implementation has not begun.
 
 ## The design doc is the spec
 
@@ -77,4 +77,3 @@ Before finishing C++ changes, format and lint using `.clang-format` and `.clang-
   - Never use bare `// NOLINT`. Always use `// NOLINTNEXTLINE(exact-check-name) -- <concise justification>` (or tightly scoped `NOLINTBEGIN`/`NOLINTEND`).
   - Never suppress `bugprone-*`, narrowing, overflow, or unchecked-access warnings without stating the invariant in the comment.
   - Mention any `.clang-tidy` changes or added `NOLINT*` comments in your final summary.
-  
