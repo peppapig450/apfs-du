@@ -390,6 +390,7 @@ def check_macho_binary(build_dir: Path) -> CheckResult:
 
     cmds: list[dict[str, object]] = []
     failures: list[str] = []
+    unverified: list[str] = []
     details: list[str] = []
 
     # otool -L
@@ -431,6 +432,8 @@ def check_macho_binary(build_dir: Path) -> CheckResult:
         if kv.get("minos") != "15.0":
             failures.append(f"Expected minos 15.0, got {kv.get('minos')!r}")
         macho_sdk = kv.get("sdk")
+        if not macho_sdk:
+            failures.append("vtool -show-build did not report an sdk field")
 
     # Cross-check against CLT SDK version
     clt_sdk_cmd = ["xcrun", "--show-sdk-version"]
@@ -438,11 +441,17 @@ def check_macho_binary(build_dir: Path) -> CheckResult:
         clt_sdk_cmd, env={"DEVELOPER_DIR": "/Library/Developer/CommandLineTools"}
     )
     cmds.append(cmd_record(clt_sdk_cmd, rc, err))
-    if rc == 0 and macho_sdk:
+    if rc != 0:
+        err_note = err.strip() or f"exit code {rc}"
+        unverified.append(f"xcrun --show-sdk-version failed ({err_note})")
+    else:
         clt_sdk = out.strip()
-        details.append(f"CLT SDK version: {clt_sdk}")
-        if macho_sdk != clt_sdk:
-            failures.append(f"Mach-O sdk ({macho_sdk}) != CLT SDK ({clt_sdk})")
+        if not clt_sdk:
+            unverified.append("xcrun --show-sdk-version returned empty output")
+        else:
+            details.append(f"CLT SDK version: {clt_sdk}")
+            if macho_sdk and macho_sdk != clt_sdk:
+                failures.append(f"Mach-O sdk ({macho_sdk}) != CLT SDK ({clt_sdk})")
 
     # lipo -archs
     lipo_cmd = ["lipo", "-archs", str(binary)]
@@ -458,7 +467,15 @@ def check_macho_binary(build_dir: Path) -> CheckResult:
             name="macho_binary_gate",
             status="FAIL",
             summary=f"{len(failures)} Mach-O verification failure(s)",
-            details=failures + details,
+            details=failures + unverified + details,
+            commands=cmds,
+        )
+    if unverified:
+        return CheckResult(
+            name="macho_binary_gate",
+            status="UNVERIFIED",
+            summary="; ".join(unverified),
+            details=unverified + details,
             commands=cmds,
         )
     return CheckResult(
