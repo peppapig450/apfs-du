@@ -130,11 +130,14 @@ public:
 
     [[nodiscard]] std::expected<std::span<const std::byte>, CursorError>
     slice_attrref(std::size_t field_offset, const attrreference_t& ref) const noexcept {
+        if ((ref.attr_dataoffset % 4) != 0) {
+            return std::unexpected(CursorError::invalid_alignment);
+        }
         return slice_relative(field_offset, ref.attr_dataoffset, ref.attr_length);
     }
 
     // Reads an attrreference_t at the current position and resolves its slice.
-    // Leaves position unchanged if either the read or target slice is out of bounds.
+    // Leaves position unchanged if the read fails or the target slice is invalid.
     [[nodiscard]] std::expected<std::span<const std::byte>, CursorError>
     read_attrref_slice() noexcept {
         if (sizeof(attrreference_t) > remaining()) {
