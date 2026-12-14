@@ -1,7 +1,6 @@
 #include <fcntl.h>
 #include <sys/attr.h>
 #include <sys/mount.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
 #include <unistd.h>
@@ -20,13 +19,13 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "core/byte_cursor.hpp"
 #include "core/unique_fd.hpp"
 #include "phase0/attr_decoder.hpp"
+#include "phase0/guard_policy.hpp"
 
 namespace {
 
@@ -45,126 +44,6 @@ std::string errno_message(int err) {
         return std::string(buf.data());
     }
     return std::format("errno {}", err);
-}
-
-// ============================================================================
-// G1: Nonmaterialization and atime guards (fail-closed, before any path lookup)
-// ============================================================================
-
-struct PolicyCheck {
-    int type;
-    int expected_value;
-    const char* name;
-};
-
-constexpr PolicyCheck kGuardPolicies[] = {
-    {
-        .type           = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
-        .expected_value = IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
-        .name           = "VFS_MATERIALIZE_DATALESS_FILES",
-    },
-    {
-        .type           = IOPOL_TYPE_VFS_ATIME_UPDATES,
-        .expected_value = IOPOL_ATIME_UPDATES_OFF,
-        .name           = "VFS_ATIME_UPDATES",
-    },
-};
-
-bool set_and_verify_policy(const char* actor, int scope, const char* scope_name) {
-    for (const PolicyCheck& pol : kGuardPolicies) {
-        errno = 0;
-        if (::setiopolicy_np(pol.type, scope, pol.expected_value) != 0) {
-            const int err = errno;
-            std::println(
-                stderr,
-                "G1 FAIL: {} setiopolicy_np({}, {}, {}) failed: errno={} ({})",
-                actor,
-                pol.name,
-                scope_name,
-                pol.expected_value,
-                err,
-                errno_message(err)
-            );
-            return false;
-        }
-        errno              = 0;
-        const int readback = ::getiopolicy_np(pol.type, scope);
-        if (readback != pol.expected_value) {
-            const int err = errno;
-            std::println(
-                stderr,
-                "G1 FAIL: {} getiopolicy_np({}, {}) returned {} (expected {}, errno={})",
-                actor,
-                pol.name,
-                scope_name,
-                readback,
-                pol.expected_value,
-                err
-            );
-            return false;
-        }
-        std::println(
-            "G1 actor={} scope={} policy={} set={} readback={} status=OK",
-            actor,
-            scope_name,
-            pol.name,
-            pol.expected_value,
-            readback
-        );
-    }
-    return true;
-}
-
-bool verify_policy_readback_only(const char* actor, int scope, const char* scope_name) {
-    for (const PolicyCheck& pol : kGuardPolicies) {
-        errno              = 0;
-        const int readback = ::getiopolicy_np(pol.type, scope);
-        if (readback != pol.expected_value) {
-            const int err = errno;
-            std::println(
-                stderr,
-                "G1 FAIL: {} getiopolicy_np({}, {}) readback={} (expected {}, errno={})",
-                actor,
-                pol.name,
-                scope_name,
-                readback,
-                pol.expected_value,
-                err
-            );
-            return false;
-        }
-        std::println(
-            "G1 actor={} scope={} policy={} readback={} status=OK",
-            actor,
-            scope_name,
-            pol.name,
-            readback
-        );
-    }
-    return true;
-}
-
-bool run_g1_guards() {
-    if (!set_and_verify_policy("main", IOPOL_SCOPE_PROCESS, "PROCESS")) {
-        return false;
-    }
-    if (!set_and_verify_policy("main", IOPOL_SCOPE_THREAD, "THREAD")) {
-        return false;
-    }
-
-    bool worker_ok = false;
-    std::thread worker([&worker_ok]() {
-        const bool proc_ok = verify_policy_readback_only("worker", IOPOL_SCOPE_PROCESS, "PROCESS");
-        const bool thr_ok  = set_and_verify_policy("worker", IOPOL_SCOPE_THREAD, "THREAD");
-        worker_ok          = proc_ok && thr_ok;
-    });
-    worker.join();
-
-    if (!worker_ok) {
-        return false;
-    }
-    std::println("G1 uid={} status=PASS", static_cast<unsigned>(::getuid()));
-    return true;
 }
 
 // ============================================================================
@@ -540,16 +419,15 @@ bool run_g5_probe() {
 int main() {
     try {
         // G1 MUST run before any path lookup or filesystem call.
-        if (!run_g1_guards()) {
-            return 1;
-        }
-        if (!run_g2_probe()) {
-            return 2;
-        }
-        if (!run_g5_probe()) {
-            return 3;
-        }
-        return 0;
+        return apfsdu::phase0::run_with_g1_guards(apfsdu::phase0::darwin_policy_ops(), []() -> int {
+            if (!run_g2_probe()) {
+                return 2;
+            }
+            if (!run_g5_probe()) {
+                return 3;
+            }
+            return 0;
+        });
     } catch (const std::exception& ex) {
         (void)std::fprintf(stderr, "phase0_probe: unhandled exception: %s\n", ex.what());
         return 1;

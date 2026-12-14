@@ -71,6 +71,7 @@ foreach name, src : unit_tests
 endforeach
 
 phase0_unit_tests = {
+  'phase0_g1_guards': 'tests/test_phase0_g1_guards.cpp',
   'phase0_g2_decoder': 'tests/test_phase0_g2_decoder.cpp',
 }
 
