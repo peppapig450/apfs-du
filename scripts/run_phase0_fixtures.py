@@ -9,6 +9,9 @@ Currently implements:
   - g1: G1.A writable APFS atime-suppression experiment (ATIME_UPDATES_OFF vs.
         ATIME_UPDATES_DEFAULT positive control, holding MATERIALIZE_DATALESS_FILES_OFF
         constant).
+  - g2: G2 buffer-size sweep (16 B–1 MiB), individual & combined attribute-mask matrix
+        (default + FSOPT_PACK_INVAL_ATTRS), 3-API manifest comparison, denied/vanished
+        entry probes on disposable APFS, Journaled HFS+, and ExFAT sparse images.
 
 Exit codes:
   0  All requested experiments passed and cleanup succeeded
@@ -19,9 +22,11 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import errno as errno_mod
 import json
 import os
 import plistlib
+import select
 import shlex
 import shutil
 import signal
@@ -34,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SUPPORTED_GATES = ("g1",)
+SUPPORTED_GATES = ("g1", "g2")
 
 # Fixed backdated timestamps for G1.A: T0 (2020-01-01Z) << T1 (2025-01-01Z)
 # so APFS relatime throttling does not suppress the positive unguarded control.
@@ -842,6 +847,545 @@ def run_g1_atime_experiment(ctx: FixtureContext, probe_bin: Path) -> ExperimentR
     )
 
 
+def run_pipe_vanish_probe(
+    probe_bin: Path,
+    vanish_dir: Path,
+    mode: str,
+    mutate_fn: Any,
+    timeout: int = 60,
+) -> tuple[int, dict[str, Any] | None, str, str]:
+    cmd = [str(probe_bin), "g2-vanish", str(vanish_dir), mode]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        ready_fds, _, _ = select.select([proc.stdout], [], [], timeout)
+        if not ready_fds:
+            proc.kill()
+            out_rest, err_rest = proc.communicate()
+            return 124, None, out_rest, f"Timed out waiting for READY_* after {timeout}s; {err_rest}"
+
+        ready_line = proc.stdout.readline()
+        if not ready_line.startswith("READY_"):
+            out_rest, err_rest = proc.communicate(timeout=timeout)
+            return proc.returncode or 1, None, ready_line + out_rest, err_rest
+
+        mutate_fn(ready_line.strip())
+        out_rest, err_rest = proc.communicate(input="GO\n", timeout=timeout)
+        parsed = json.loads(out_rest.strip()) if proc.returncode == 0 and out_rest.strip() else None
+        return proc.returncode, parsed, ready_line.strip(), err_rest.strip()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+def run_g2_fs_experiment(
+    ctx: FixtureContext,
+    probe_bin: Path,
+    *,
+    fs_key: str,
+    fs_type: str,
+    expected_fstype: str,
+    volname: str,
+    owners: bool,
+) -> ExperimentResult:
+    exp_name = f"G2_{fs_key}"
+    try:
+        vol = ctx.create_volume(
+            name=f"g2_{fs_key}",
+            fs_type=fs_type,
+            expected_fstype=expected_fstype,
+            size="128m",
+            volname=volname,
+            owners=owners,
+        )
+    except RuntimeError as exc:
+        if fs_key != "apfs" and "hdiutil create" in str(exc):
+            return ExperimentResult(
+                gate="G2",
+                experiment=exp_name,
+                verdict="INCONCLUSIVE",
+                summary=f"Host could not create disposable {fs_type} image: {exc}",
+            )
+        raise
+
+    mnt = vol.mountpoint
+    vol.verify_still_mounted()
+
+    manifest_dir = mnt / "manifest_dir"
+    vanish_dir = mnt / "vanish_dir"
+    manifest_dir.mkdir(mode=0o755)
+    vanish_dir.mkdir(mode=0o755)
+
+    # Independent manifest oracle: name -> {"type": "reg"|"dir"|"lnk", "size": int|None, ...}
+    manifest: dict[str, dict[str, Any]] = {}
+    chmod_restore: list[tuple[Path, int]] = []
+
+    try:
+        # 1. 24 regular files with varied sizes and name lengths (1 B up to 180 B)
+        sizes = [0, 1, 17, 4096, 16384, 65536]
+        reg_specs: list[tuple[str, int]] = [("a", 0), ("long_" + ("x" * 175), 4096)]
+        for i in range(22):
+            reg_specs.append((f"reg_{i:02d}.bin", sizes[i % len(sizes)]))
+
+        for idx, (rname, rsize) in enumerate(reg_specs):
+            rpath = manifest_dir / rname
+            with open(rpath, "wb") as fh:
+                if rsize > 0:
+                    fh.write(bytes(((idx + j) & 0xFF) for j in range(rsize)))
+                fh.flush()
+                os.fsync(fh.fileno())
+            manifest[rname] = {"type": "reg", "size": rsize}
+
+        # 2. Subdirectories
+        (manifest_dir / "sub_empty").mkdir(mode=0o755)
+        manifest["sub_empty"] = {"type": "dir", "size": None}
+
+        sub_pop = manifest_dir / "sub_pop"
+        sub_pop.mkdir(mode=0o755)
+        for i in range(2):
+            with open(sub_pop / f"nested_{i}.bin", "wb") as fh:
+                fh.write(b"nested")
+                fh.flush()
+                os.fsync(fh.fileno())
+        manifest["sub_pop"] = {"type": "dir", "size": None}
+
+        # 3. Symlinks (regular target, dir target, dangling target)
+        symlink_supported = True
+        symlink_error: str | None = None
+        for sname, starget in (
+            ("sym_reg", "a"),
+            ("sym_dir", "sub_pop"),
+            ("sym_dangling", "does_not_exist"),
+        ):
+            try:
+                os.symlink(starget, manifest_dir / sname)
+                manifest[sname] = {"type": "lnk", "size": len(starget.encode("utf-8"))}
+            except OSError as exc:
+                symlink_supported = False
+                symlink_error = str(exc)
+                break
+
+        # 4. POSIX-only fixtures (hard links + chmod 000 denied dir & file)
+        has_hardlinks = False
+        has_denied = False
+        if owners:
+            hl_a = manifest_dir / "hl_a.bin"
+            hl_b = manifest_dir / "hl_b.bin"
+            with open(hl_a, "wb") as fh:
+                fh.write(b"hardlink_payload" * 64)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.link(hl_a, hl_b)
+            hl_size = 16 * 64
+            manifest["hl_a.bin"] = {"type": "reg", "size": hl_size, "hardlink_peer": "hl_b.bin"}
+            manifest["hl_b.bin"] = {"type": "reg", "size": hl_size, "hardlink_peer": "hl_a.bin"}
+            has_hardlinks = True
+
+            sub_denied = manifest_dir / "sub_denied"
+            sub_denied.mkdir(mode=0o755)
+            with open(sub_denied / "hidden.bin", "wb") as fh:
+                fh.write(b"secret")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(sub_denied, 0o000)
+            chmod_restore.append((sub_denied, 0o700))
+            manifest["sub_denied"] = {"type": "dir", "size": None}
+
+            file_denied = manifest_dir / "file_denied.bin"
+            with open(file_denied, "wb") as fh:
+                fh.write(b"denied_file")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(file_denied, 0o000)
+            chmod_restore.append((file_denied, 0o600))
+            manifest["file_denied.bin"] = {"type": "reg", "size": 11}
+            has_denied = True
+
+        # 5. Separate vanish_dir (12 files) for deterministic vanished-entry probes
+        vanish_names = [f"v_{i:02d}.bin" for i in range(12)]
+        for vname in vanish_names:
+            with open(vanish_dir / vname, "wb") as fh:
+                fh.write(b"vanish")
+                fh.flush()
+                os.fsync(fh.fileno())
+
+        vol.verify_still_mounted()
+
+        # Run g2-sweep on immutable manifest_dir
+        sweep_cmd = [str(probe_bin), "g2-sweep", str(manifest_dir)]
+        if has_denied:
+            sweep_cmd.extend(["sub_denied", "sub_denied/hidden.bin"])
+        rc_sweep, out_sweep, err_sweep = run_cmd(sweep_cmd)
+        if rc_sweep != 0 or not out_sweep.strip():
+            return ExperimentResult(
+                gate="G2",
+                experiment=exp_name,
+                verdict="ERROR",
+                summary=f"g2-sweep failed on {fs_type} (exit {rc_sweep})",
+                observations={"stderr": err_sweep.strip(), "stdout": out_sweep.strip()[:1000]},
+            )
+        sweep_data = json.loads(out_sweep)
+
+        # Run g2-vanish after-bulk: unlink v_05.bin after bulk, before getattrlistat/fstatat
+        vanish_target_1 = "v_05.bin"
+
+        def _unlink_after_bulk(_ready: str) -> None:
+            vol.verify_still_mounted()
+            (vanish_dir / vanish_target_1).unlink()
+
+        rc_v1, v1_data, v1_ready, v1_err = run_pipe_vanish_probe(
+            probe_bin, vanish_dir, "after-bulk", _unlink_after_bulk
+        )
+
+        # Recreate v_05.bin and run g2-vanish after-batch1 (mid-enumeration unlink)
+        with open(vanish_dir / vanish_target_1, "wb") as fh:
+            fh.write(b"vanish")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        vanish_target_2_holder: list[str] = []
+        vanish_unseen_available: list[bool] = []
+
+        def _unlink_after_batch1(ready: str) -> None:
+            vol.verify_still_mounted()
+            kv = parse_kv_tokens(ready)
+            seen = set(kv.get("names", "").split(",")) if kv.get("names") else set()
+            unseen = [n for n in vanish_names if n not in seen]
+            vanish_unseen_available.append(bool(unseen))
+            if unseen:
+                chosen = unseen[0]
+                vanish_target_2_holder.append(chosen)
+                (vanish_dir / chosen).unlink()
+
+        rc_v2, v2_data, v2_ready, v2_err = run_pipe_vanish_probe(
+            probe_bin, vanish_dir, "after-batch1", _unlink_after_batch1
+        )
+    finally:
+        for p, mode_bits in reversed(chmod_restore):
+            try:
+                if p.exists():
+                    os.chmod(p, mode_bits)
+            except OSError:
+                pass
+
+    # Evaluate against independent manifest oracle
+    failures: list[str] = []
+    notes: list[str] = []
+    expected_names = set(manifest.keys())
+
+    # A. Buffer-size sweep validation
+    bulk_sweep = sweep_data.get("bulk_sweep", [])
+    ok_sizes: list[int] = []
+    erange_sizes: list[int] = []
+    multibatch_seen = False
+    for row in bulk_sweep:
+        sz = row["buf_size"]
+        st = row["status"]
+        if st == "errno" and row["errno"] == errno_mod.ERANGE:
+            erange_sizes.append(sz)
+        elif st == "ok":
+            ok_sizes.append(sz)
+            if row["batches"] > 1:
+                multibatch_seen = True
+            got_names = set(row.get("names", []))
+            if row["entry_count"] != len(expected_names) or row["unique_names"] != len(expected_names):
+                failures.append(
+                    f"bulk_sweep buf={sz}: count={row['entry_count']} unique={row['unique_names']} "
+                    f"!= manifest {len(expected_names)}"
+                )
+            elif got_names != expected_names:
+                failures.append(f"bulk_sweep buf={sz}: name set mismatch vs manifest")
+        else:
+            failures.append(f"bulk_sweep buf={sz}: unexpected status={st} errno={row['errno']}")
+
+    if 16 not in erange_sizes or 24 not in erange_sizes:
+        failures.append(f"bulk_sweep: expected ERANGE at 16/24 B, got erange_sizes={erange_sizes}")
+    if 65536 not in ok_sizes or 1048576 not in ok_sizes:
+        failures.append(f"bulk_sweep: expected ok at 64 KiB and 1 MiB, got ok_sizes={ok_sizes}")
+    if not multibatch_seen:
+        failures.append("bulk_sweep: no buffer size exercised multi-batch (>1) enumeration")
+
+    single_sweep = sweep_data.get("single_sweep", [])
+    single_trunc_sizes: list[int] = []
+    single_ok_sizes: list[int] = []
+    reported_req_sizes: set[int] = set()
+    for r in single_sweep:
+        sz = r["buf_size"]
+        st = r["status"]
+        if st == "insufficient_buffer":
+            single_trunc_sizes.append(sz)
+            req_sz = r.get("required_size", 0)
+            if req_sz <= sz:
+                failures.append(
+                    f"single_sweep buf={sz}: insufficient_buffer required_size={req_sz} <= buf_size"
+                )
+            else:
+                reported_req_sizes.add(req_sz)
+        elif st == "ok":
+            single_ok_sizes.append(sz)
+        else:
+            failures.append(
+                f"single_sweep buf={sz}: unexpected status={st} errno={r.get('errno')}"
+            )
+    if not single_trunc_sizes:
+        failures.append("single_sweep: expected insufficient_buffer on small buffers")
+    if len(reported_req_sizes) > 1:
+        failures.append(f"single_sweep: inconsistent required_size across trials: {sorted(reported_req_sizes)}")
+    elif len(reported_req_sizes) == 1:
+        req_threshold = next(iter(reported_req_sizes))
+        for r in single_sweep:
+            if r["buf_size"] >= req_threshold and r["status"] != "ok":
+                failures.append(
+                    f"single_sweep buf={r['buf_size']} >= required_size={req_threshold} "
+                    f"did not return ok (got {r['status']})"
+                )
+    if 65536 not in single_ok_sizes or 1048576 not in single_ok_sizes:
+        failures.append(f"single_sweep: expected ok at 64 KiB and 1 MiB, got {single_ok_sizes}")
+
+    # B. Individual & combined mask sweep validation
+    mask_sweep = sweep_data.get("mask_sweep", [])
+    mask_mismatches: list[str] = []
+    for row in mask_sweep:
+        if row["bulk_status"] != "ok":
+            failures.append(
+                f"mask {row['mask']} ({row['layout']}): bulk_status={row['bulk_status']} "
+                f"errno={row['bulk_errno']}"
+            )
+            continue
+        if row["bulk_entries"] != len(expected_names) or row.get("unique_names") != len(expected_names):
+            failures.append(
+                f"mask {row['mask']} ({row['layout']}): bulk_entries={row['bulk_entries']} "
+                f"unique_names={row.get('unique_names')} != {len(expected_names)}"
+            )
+        for cls in ("reg", "dir", "lnk"):
+            rep = row.get(cls)
+            if rep is None:
+                continue
+            if rep.get("status") != "ok":
+                failures.append(
+                    f"mask {row['mask']} ({row['layout']}) {cls}: single status={rep.get('status')} "
+                    f"errno={rep.get('errno')}"
+                )
+            else:
+                if rep.get("match") is not True:
+                    mask_mismatches.append(
+                        f"{row['mask']}({row['layout']},{cls}): bulk_ret={rep.get('bulk_ret')} "
+                        f"single_ret={rep.get('single_ret')}"
+                    )
+                if row["layout"] == "pack_inval" and rep.get("default_vs_pack_inval_match") is not True:
+                    failures.append(
+                        f"mask {row['mask']} ({cls}): default vs pack_inval decoded mismatch"
+                    )
+
+    if mask_mismatches:
+        notes.append(f"mask bulk-vs-single differences ({len(mask_mismatches)}): {mask_mismatches[:5]}")
+        if fs_key == "apfs":
+            failures.append(f"APFS mask bulk-vs-single mismatches: {mask_mismatches[:5]}")
+
+    # C. 3-API comparison against independent manifest
+    entries = sweep_data.get("entries", [])
+    seen_names: list[str] = []
+    by_name: dict[str, dict[str, Any]] = {}
+    objtype_map = {1: "reg", 2: "dir", 5: "lnk"}
+    alloc_diffs = 0
+    for ent in entries:
+        nm = ent["name"]
+        seen_names.append(nm)
+        by_name[nm] = ent
+
+    if len(seen_names) != len(set(seen_names)):
+        failures.append("3-API bulk entries contained duplicate names")
+    if set(seen_names) != expected_names:
+        failures.append(
+            f"3-API entry set mismatch: missing={sorted(expected_names - set(seen_names))} "
+            f"extra={sorted(set(seen_names) - expected_names)}"
+        )
+
+    unique_fileids: set[int] = set()
+    non_apfs_single_diffs = 0
+    for nm, exp in manifest.items():
+        ent = by_name.get(nm)
+        if ent is None:
+            continue
+        b = ent["bulk"]
+        f = ent["fstatat"]
+        if f.get("errno") != 0:
+            failures.append(f"entry {nm}: fstatat errno={f.get('errno')}")
+            continue
+        if ent["single_status"] != "ok":
+            failures.append(f"entry {nm}: single_status={ent['single_status']} errno={ent['single_errno']}")
+        if not ent["bulk_single_match"]:
+            if fs_key == "apfs":
+                failures.append(f"entry {nm}: bulk vs single decoded mismatch on APFS")
+            else:
+                non_apfs_single_diffs += 1
+
+        got_bulk_type = objtype_map.get(b.get("objtype"))
+        if got_bulk_type != exp["type"] or f.get("type") != exp["type"]:
+            failures.append(
+                f"entry {nm}: type mismatch manifest={exp['type']} bulk={got_bulk_type} "
+                f"fstatat={f.get('type')}"
+            )
+        if b.get("fileid") is None or b.get("fileid") == 0:
+            failures.append(f"entry {nm}: fileid missing or zero ({b.get('fileid')})")
+        elif b.get("fileid") != f.get("st_ino"):
+            failures.append(f"entry {nm}: fileid {b.get('fileid')} != st_ino {f.get('st_ino')}")
+        else:
+            unique_fileids.add(int(b["fileid"]))
+
+        if exp["type"] == "reg":
+            if b.get("totalsize") != exp["size"] or f.get("st_size") != exp["size"]:
+                failures.append(
+                    f"entry {nm}: size mismatch manifest={exp['size']} bulk={b.get('totalsize')} "
+                    f"fstatat={f.get('st_size')}"
+                )
+            if b.get("linkcount") is not None and b.get("linkcount") != f.get("st_nlink"):
+                failures.append(
+                    f"entry {nm}: linkcount {b.get('linkcount')} != st_nlink {f.get('st_nlink')}"
+                )
+            if b.get("allocsize") is not None and b.get("allocsize") != f.get("st_blocks_bytes"):
+                alloc_diffs += 1
+        elif exp["type"] == "dir":
+            if b.get("ret", {}).get("file") != "0x00000000":
+                failures.append(f"dir {nm}: unexpected fileattr returned mask {b.get('ret', {}).get('file')}")
+
+    expected_distinct_ids = len(manifest) - (1 if has_hardlinks else 0)
+    if len(unique_fileids) != expected_distinct_ids:
+        failures.append(
+            f"distinct fileid count {len(unique_fileids)} != expected {expected_distinct_ids}"
+        )
+    if non_apfs_single_diffs:
+        notes.append(f"non-APFS 3-API bulk_single_match=False count: {non_apfs_single_diffs}")
+
+    if has_hardlinks and "hl_a.bin" in by_name and "hl_b.bin" in by_name:
+        id_a = by_name["hl_a.bin"]["bulk"].get("fileid")
+        id_b = by_name["hl_b.bin"]["bulk"].get("fileid")
+        lc_a = by_name["hl_a.bin"]["bulk"].get("linkcount")
+        if id_a != id_b or lc_a != 2:
+            failures.append(f"hardlink check failed: id_a={id_a} id_b={id_b} linkcount={lc_a}")
+
+    reopen_stable = sweep_data.get("reopen_id_stable")
+    if fs_key in {"apfs", "hfsj"} and reopen_stable is not True:
+        failures.append(f"reopen_id_stable={reopen_stable} on {fs_type}")
+
+    # D. Denied entry validation (APFS & HFS+J)
+    denied = sweep_data.get("denied")
+    if has_denied:
+        if (
+            not isinstance(denied, dict)
+            or denied.get("openat_errno") != errno_mod.EACCES
+            or denied.get("getattrlistat_errno") != errno_mod.EACCES
+            or denied.get("fstatat_errno") != errno_mod.EACCES
+        ):
+            failures.append(f"denied check expected EACCES on all 3 APIs, got {denied}")
+
+    # E. Vanished entry validation
+    if rc_v1 != 0 or v1_data is None:
+        failures.append(f"g2-vanish after-bulk failed (rc={rc_v1}): {v1_err}")
+    else:
+        v1_by_name = {e["name"]: e for e in v1_data.get("entries", [])}
+        vt = v1_by_name.get(vanish_target_1)
+        if not vt or vt.get("single_errno") != errno_mod.ENOENT or vt.get("fstatat_errno") != errno_mod.ENOENT:
+            failures.append(f"g2-vanish after-bulk target {vanish_target_1} expected ENOENT, got {vt}")
+        for surv in vanish_names:
+            if surv == vanish_target_1:
+                continue
+            se = v1_by_name.get(surv)
+            if (
+                not se
+                or se.get("single_status") != "ok"
+                or se.get("single_errno") != 0
+                or se.get("fstatat_errno") != 0
+            ):
+                failures.append(f"g2-vanish after-bulk survivor {surv} failed: {se}")
+
+    v2_target = vanish_target_2_holder[0] if vanish_target_2_holder else None
+    if rc_v2 != 0 or v2_data is None:
+        failures.append(f"g2-vanish after-batch1 failed (rc={rc_v2}): {v2_err}")
+    else:
+        if not vanish_unseen_available or not vanish_unseen_available[0]:
+            failures.append("g2-vanish after-batch1: no unseen entry remained after batch 1")
+        if v2_data.get("batches", 0) <= 1:
+            failures.append(f"g2-vanish after-batch1: expected >1 batches, got {v2_data.get('batches')}")
+        v2_entries = v2_data.get("entries", [])
+        v2_names = [e["name"] for e in v2_entries]
+        if len(v2_names) != len(set(v2_names)):
+            failures.append("g2-vanish after-batch1 produced duplicate names")
+        expected_survivors = set(vanish_names) - ({v2_target} if v2_target else set())
+        missing_surv = expected_survivors - set(v2_names)
+        if missing_surv:
+            failures.append(f"g2-vanish after-batch1 lost surviving entries: {sorted(missing_surv)}")
+        for e in v2_entries:
+            if e["name"] in expected_survivors and e.get("entry_error") not in (None, 0):
+                failures.append(f"g2-vanish after-batch1 survivor {e['name']} had entry_error={e.get('entry_error')}")
+        notes.append(
+            f"vanish after-batch1: target={v2_target} observed_in_bulk={v2_target in set(v2_names)} "
+            f"batches={v2_data.get('batches')} total_entries={len(v2_names)}"
+        )
+
+    notes.append(
+        f"fs={fs_type} manifest_entries={len(manifest)} symlink_supported={symlink_supported} "
+        f"erange_sizes={erange_sizes} ok_sizes_count={len(ok_sizes)} "
+        f"single_trunc_count={len(single_trunc_sizes)} mask_trials={len(mask_sweep)} "
+        f"reopen_id_stable={reopen_stable} alloc_vs_blocks_diffs={alloc_diffs}"
+    )
+
+    observations = {
+        "fs_type": fs_type,
+        "mount_line": vol.mount_line,
+        "fstatfs": vol.fstatfs_info,
+        "manifest_count": len(manifest),
+        "symlink_supported": symlink_supported,
+        "symlink_error": symlink_error,
+        "vol_caps": sweep_data.get("vol_caps"),
+        "bulk_sweep": [
+            {k: v for k, v in row.items() if k != "names"} for row in bulk_sweep
+        ],
+        "single_sweep": single_sweep,
+        "mask_sweep": mask_sweep,
+        "reopen_id_stable": reopen_stable,
+        "denied": denied,
+        "vanish_after_bulk": {"ready": v1_ready, "target": vanish_target_1, "data": v1_data},
+        "vanish_after_batch1": {"ready": v2_ready, "target": v2_target, "data": v2_data},
+        "sample_entries": entries[:5],
+    }
+
+    if failures:
+        return ExperimentResult(
+            gate="G2",
+            experiment=exp_name,
+            verdict="FAIL",
+            summary=f"{fs_type} G2 validation failed ({len(failures)} failure(s))",
+            observations=observations,
+            details=failures + notes,
+        )
+
+    return ExperimentResult(
+        gate="G2",
+        experiment=exp_name,
+        verdict="PASS",
+        summary=(
+            f"{fs_type} G2 sweep, mask matrix ({len(mask_sweep)} trials), 3-API manifest "
+            f"({len(manifest)} entries), and vanish probes passed"
+        ),
+        observations=observations,
+        details=notes,
+    )
+
+
 def collect_host_context() -> dict[str, str]:
     ctx: dict[str, str] = {"uid": str(os.getuid())}
     for key, argv, env in (
@@ -932,6 +1476,40 @@ def main() -> int:
             raise RuntimeError(f"--out-dir must be outside fixture workspace {ctx.case_dir}")
         if "g1" in gates:
             results.append(run_g1_atime_experiment(ctx, probe_bin))
+        if "g2" in gates:
+            results.append(
+                run_g2_fs_experiment(
+                    ctx,
+                    probe_bin,
+                    fs_key="apfs",
+                    fs_type="APFS",
+                    expected_fstype="apfs",
+                    volname="APFSDuG2APFS",
+                    owners=True,
+                )
+            )
+            results.append(
+                run_g2_fs_experiment(
+                    ctx,
+                    probe_bin,
+                    fs_key="hfsj",
+                    fs_type="Journaled HFS+",
+                    expected_fstype="hfs",
+                    volname="APFSDuG2HFSJ",
+                    owners=True,
+                )
+            )
+            results.append(
+                run_g2_fs_experiment(
+                    ctx,
+                    probe_bin,
+                    fs_key="exfat",
+                    fs_type="ExFAT",
+                    expected_fstype="exfat",
+                    volname="APFSDuG2ExFAT",
+                    owners=False,
+                )
+            )
     except KeyboardInterrupt as exc:
         interrupted = True
         error_msg = f"Interrupted: {exc}"
