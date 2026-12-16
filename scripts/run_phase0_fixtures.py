@@ -12,6 +12,9 @@ Currently implements:
   - g2: G2 buffer-size sweep (16 B–1 MiB), individual & combined attribute-mask matrix
         (default + FSOPT_PACK_INVAL_ATTRS), 3-API manifest comparison, denied/vanished
         entry probes on disposable APFS, Journaled HFS+, and ExFAT sparse images.
+  - g5: G5 extended host firmlink/volume-identity probe, nested APFS mounts & in-scope
+        cross-volume inode collisions, deterministic bulk->lookup & lookup->open races,
+        cursor restart (reopen vs. lseek), and mode/ACL denial propagation.
 
 Exit codes:
   0  All requested experiments passed and cleanup succeeded
@@ -26,6 +29,7 @@ import errno as errno_mod
 import json
 import os
 import plistlib
+import pwd
 import select
 import shlex
 import shutil
@@ -39,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SUPPORTED_GATES = ("g1", "g2")
+SUPPORTED_GATES = ("g1", "g2", "g5")
 
 # Fixed backdated timestamps for G1.A: T0 (2020-01-01Z) << T1 (2025-01-01Z)
 # so APFS relatime throttling does not suppress the positive unguarded control.
@@ -847,14 +851,11 @@ def run_g1_atime_experiment(ctx: FixtureContext, probe_bin: Path) -> ExperimentR
     )
 
 
-def run_pipe_vanish_probe(
-    probe_bin: Path,
-    vanish_dir: Path,
-    mode: str,
+def run_pipe_probe(
+    cmd: list[str],
     mutate_fn: Any,
     timeout: int = 60,
 ) -> tuple[int, dict[str, Any] | None, str, str]:
-    cmd = [str(probe_bin), "g2-vanish", str(vanish_dir), mode]
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -872,12 +873,27 @@ def run_pipe_vanish_probe(
 
         ready_line = proc.stdout.readline()
         if not ready_line.startswith("READY_"):
-            out_rest, err_rest = proc.communicate(timeout=timeout)
+            try:
+                out_rest, err_rest = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out_rest, err_rest = proc.communicate()
+                return 124, None, ready_line + out_rest, f"Timed out waiting for probe exit; {err_rest}"
             return proc.returncode or 1, None, ready_line + out_rest, err_rest
 
         mutate_fn(ready_line.strip())
-        out_rest, err_rest = proc.communicate(input="GO\n", timeout=timeout)
-        parsed = json.loads(out_rest.strip()) if proc.returncode == 0 and out_rest.strip() else None
+        try:
+            out_rest, err_rest = proc.communicate(input="GO\n", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out_rest, err_rest = proc.communicate()
+            return 124, None, ready_line.strip(), f"Timed out after GO after {timeout}s; {err_rest}"
+        parsed: dict[str, Any] | None = None
+        if proc.returncode == 0 and out_rest.strip():
+            try:
+                parsed = json.loads(out_rest.strip())
+            except json.JSONDecodeError as exc:
+                return proc.returncode, None, ready_line.strip(), f"Invalid JSON output: {exc}; {err_rest.strip()}"
         return proc.returncode, parsed, ready_line.strip(), err_rest.strip()
     finally:
         if proc.poll() is None:
@@ -889,6 +905,20 @@ def run_pipe_vanish_probe(
                     pipe.close()
                 except OSError:
                     pass
+
+
+def run_pipe_vanish_probe(
+    probe_bin: Path,
+    vanish_dir: Path,
+    mode: str,
+    mutate_fn: Any,
+    timeout: int = 60,
+) -> tuple[int, dict[str, Any] | None, str, str]:
+    return run_pipe_probe(
+        [str(probe_bin), "g2-vanish", str(vanish_dir), mode],
+        mutate_fn,
+        timeout=timeout,
+    )
 
 
 def run_g2_fs_experiment(
@@ -1386,6 +1416,794 @@ def run_g2_fs_experiment(
     )
 
 
+def run_g5_host_ext_experiment(probe_bin: Path) -> ExperimentResult:
+    rc, out, err = run_cmd([str(probe_bin), "g5-host-ext"])
+    if rc != 0 or not out.strip():
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.A_host_firmlinks",
+            verdict="ERROR",
+            summary=f"g5-host-ext failed (exit {rc})",
+            observations={"stderr": err.strip(), "stdout": out.strip()[:1000]},
+        )
+
+    data = json.loads(out)
+    ids = {row["path"]: row for row in data.get("identities", [])}
+    pb = {(row["parent"], row["entry"]): row for row in data.get("parent_bulk", [])}
+
+    failures: list[str] = []
+    notes: list[str] = []
+
+    root = ids.get("/")
+    data_vol = ids.get("/System/Volumes/Data")
+    apps = ids.get("/Applications")
+    users = ids.get("/Users")
+    data_users = ids.get("/System/Volumes/Data/Users")
+
+    if not (root and data_vol and apps and users and data_users):
+        failures.append("Missing one or more expected host identity paths")
+    else:
+        for label, row in (
+            ("/", root),
+            ("/System/Volumes/Data", data_vol),
+            ("/Applications", apps),
+            ("/Users", users),
+            ("/System/Volumes/Data/Users", data_users),
+        ):
+            if "error" in row:
+                failures.append(f"query_single({label!r}) failed: {row.get('error')}")
+            if row.get("lstat_errno") != 0:
+                failures.append(f"lstat({label!r}) failed: errno={row.get('lstat_errno')}")
+            for field_name in ("realdevid", "realfsid", "fileid"):
+                if row.get(field_name) is None:
+                    failures.append(f"query_single({label!r}) omitted {field_name}")
+
+        if not failures:
+            if root["realdevid"] == data_vol["realdevid"]:
+                failures.append("/ and /System/Volumes/Data share identical realdevid")
+            if root["realfsid"] == data_vol["realfsid"]:
+                failures.append("/ and /System/Volumes/Data share identical realfsid")
+            if (
+                users["realdevid"] != data_users["realdevid"]
+                or users["realdevid"] != data_vol["realdevid"]
+                or users["realfsid"] != data_users["realfsid"]
+                or users["realfsid"] != data_vol["realfsid"]
+                or users["fileid"] != data_users["fileid"]
+            ):
+                failures.append("/Users and /System/Volumes/Data/Users alias identity mismatch")
+            if apps["realdevid"] != data_vol["realdevid"] or apps["realfsid"] != data_vol["realfsid"]:
+                failures.append("/Applications did not resolve onto Data volume realdevid/realfsid")
+            if users.get("sf_firmlink") is not False or apps.get("sf_firmlink") is not False:
+                failures.append(
+                    "Single-call getattrlist(FSOPT_NOFOLLOW) on /Users or /Applications did not report sf_firmlink=false"
+                )
+            if users.get("nofirmlinkpath") != "/System/Volumes/Data/Users":
+                failures.append(f"/Users nofirmlinkpath={users.get('nofirmlinkpath')!r} != '/System/Volumes/Data/Users'")
+            if apps.get("nofirmlinkpath") != "/System/Volumes/Data/Applications":
+                failures.append(
+                    f"/Applications nofirmlinkpath={apps.get('nofirmlinkpath')!r} != '/System/Volumes/Data/Applications'"
+                )
+
+            for entry in ("Applications", "Users"):
+                brow = pb.get(("/", entry))
+                if not brow or brow.get("status") != "ok":
+                    failures.append(f"parent_bulk('/', {entry!r}) failed: {brow}")
+                elif brow.get("sf_firmlink") is not True or brow.get("realdevid") != root["realdevid"]:
+                    failures.append(f"parent_bulk('/', {entry!r}) did not report System SF_FIRMLINK=true")
+
+    home_row = pb.get(("/System/Volumes/Data", "home"))
+    notes.append(f"/System/Volumes/Data/home parent_bulk: {home_row}")
+
+    if failures:
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.A_host_firmlinks",
+            verdict="FAIL",
+            summary=f"G5 host firmlink probe failed ({len(failures)} failure(s))",
+            observations=data,
+            details=failures + notes,
+        )
+    return ExperimentResult(
+        gate="G5",
+        experiment="G5.A_host_firmlinks",
+        verdict="PASS",
+        summary=(
+            "Host REALDEVID/REALFSID/NOFIRMLINKPATH and parent-bulk SF_FIRMLINK "
+            "verified on boot volume group"
+        ),
+        observations=data,
+        details=notes,
+    )
+
+
+def run_g5_nested_mounts_experiment(ctx: FixtureContext, probe_bin: Path) -> ExperimentResult:
+    vol_a = ctx.create_volume(
+        name="g5_vol_a",
+        fs_type="APFS",
+        expected_fstype="apfs",
+        size="128m",
+        volname="APFSDuG5VolA",
+        owners=True,
+    )
+    mnt_a = vol_a.mountpoint
+    vol_a.verify_still_mounted()
+
+    # Create nested mountpoint inside vol_a and attach vol_b there.
+    nested_mnt = mnt_a / "nested_b"
+    nested_mnt.mkdir(mode=0o755)
+    vol_b = ctx.create_volume(
+        name="g5_vol_b",
+        fs_type="APFS",
+        expected_fstype="apfs",
+        size="128m",
+        volname="APFSDuG5VolB",
+        owners=True,
+        mountpoint=nested_mnt,
+    )
+    if vol_b.expected_fsid == vol_a.expected_fsid:
+        raise RuntimeError("Nested vol_b did not receive a distinct f_fsid from vol_a")
+    vol_a.verify_still_mounted()
+    vol_b.verify_still_mounted()
+
+    # Populate vol_a and vol_b with independent regular files (32 each) to discover
+    # same-inode-number different-volume collisions inside the traversed root mnt_a.
+    sub_a = mnt_a / "sub_a"
+    sub_a.mkdir(mode=0o755)
+    a_files_ino: dict[str, int] = {}
+    for i in range(32):
+        p = sub_a / f"f_{i:02d}.bin"
+        with open(p, "wb") as fh:
+            fh.write(b"volA" * 16)
+            fh.flush()
+            os.fsync(fh.fileno())
+        a_files_ino[f"sub_a/f_{i:02d}.bin"] = os.lstat(p).st_ino
+
+    sub_b = nested_mnt / "sub_b"
+    sub_b.mkdir(mode=0o755)
+    b_files_ino: dict[str, int] = {}
+    for i in range(32):
+        p = sub_b / f"g_{i:02d}.bin"
+        with open(p, "wb") as fh:
+            fh.write(b"volB" * 16)
+            fh.flush()
+            os.fsync(fh.fileno())
+        b_files_ino[f"nested_b/sub_b/g_{i:02d}.bin"] = os.lstat(p).st_ino
+
+    # Add a hard link inside vol_b
+    os.link(sub_b / "g_00.bin", sub_b / "g_00_hl.bin")
+    b_files_ino["nested_b/sub_b/g_00_hl.bin"] = os.lstat(sub_b / "g_00_hl.bin").st_ino
+
+    root_a_ino = os.lstat(mnt_a).st_ino
+    root_b_ino = os.lstat(nested_mnt).st_ino
+    colliding_file_inos = sorted(set(a_files_ino.values()) & set(b_files_ino.values()))
+
+    # Run g5-walk rooted at mnt_a (so both root_a_ino=2 and root_b_ino=2 are in scope):
+    # 1) default (crossing OFF)
+    # 2) --cross-mounts (forward)
+    # 3) --cross-mounts --reverse-order
+    rc_def, out_def, err_def = run_cmd([str(probe_bin), "g5-walk", str(mnt_a)])
+    rc_fwd, out_fwd, err_fwd = run_cmd([str(probe_bin), "g5-walk", str(mnt_a), "--cross-mounts"])
+    rc_rev, out_rev, err_rev = run_cmd(
+        [str(probe_bin), "g5-walk", str(mnt_a), "--cross-mounts", "--reverse-order"]
+    )
+    if rc_def != 0 or rc_fwd != 0 or rc_rev != 0:
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.B_nested_mounts_and_collisions",
+            verdict="ERROR",
+            summary=f"g5-walk failed (rc_def={rc_def}, rc_fwd={rc_fwd}, rc_rev={rc_rev})",
+            observations={"err_def": err_def, "err_fwd": err_fwd, "err_rev": err_rev},
+        )
+
+    w_def = json.loads(out_def)
+    w_fwd = json.loads(out_fwd)
+    w_rev = json.loads(out_rev)
+
+    failures: list[str] = []
+    notes: list[str] = [
+        f"root_a_ino={root_a_ino} root_b_ino={root_b_ino} "
+        f"regular_file_ino_collisions={len(colliding_file_inos)} sample={colliding_file_inos[:5]}"
+    ]
+
+    os_meta_prefixes = (".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems")
+
+    def is_os_meta(rel_path: str) -> bool:
+        parts = rel_path.split("/")
+        return any(p in os_meta_prefixes for p in parts)
+
+    for label, w in (("default", w_def), ("cross_fwd", w_fwd), ("cross_rev", w_rev)):
+        non_meta_errs = [e for e in w.get("errors", []) if not is_os_meta(e.get("path", ""))]
+        if non_meta_errs:
+            failures.append(f"{label} scan encountered unexpected fixture errors: {non_meta_errs}")
+        if w.get("errors"):
+            notes.append(f"{label} scan os_meta_errors={len(w['errors']) - len(non_meta_errs)}")
+
+    # Check crossing OFF: 1 segment (vol_a), 1 excluded edge at nested_b, 0 vol_b files
+    if len(w_def["segments"]) != 1:
+        failures.append(f"default scan expected 1 segment, got {len(w_def['segments'])}")
+    def_edges = [e for e in w_def["edges"] if e["entry"] == "nested_b"]
+    if (
+        len(def_edges) != 1
+        or def_edges[0]["disposition"] != "excluded"
+        or def_edges[0].get("mntstatus") is None
+        or (def_edges[0]["mntstatus"] & 1) == 0
+    ):
+        failures.append(f"default scan expected excluded DIR_MNTSTATUS_MNTPOINT edge at nested_b, got {def_edges}")
+    def_file_list = [f["path"] for s in w_def["segments"] for f in s["files"] if not is_os_meta(f["path"])]
+    def_files = set(def_file_list)
+    if len(def_file_list) != len(def_files):
+        failures.append(f"default scan reported duplicate file paths ({len(def_file_list)} vs {len(def_files)} unique)")
+    if def_files != set(a_files_ino.keys()):
+        failures.append(f"default scan file set mismatch: got {len(def_files)} expected {len(a_files_ino)}")
+
+    # Check crossing ON (forward & reverse): 2 segments, 1 crossed edge, identical canonical sets
+    def canonical_signature(walk: dict[str, Any], label: str) -> dict[int, dict[str, list[tuple[str, int]]]]:
+        segs: dict[int, dict[str, list[tuple[str, int]]]] = {}
+        for s in walk["segments"]:
+            dev = s["realdevid"]
+            if dev in segs:
+                failures.append(f"{label} scan emitted duplicate segment for realdevid={dev}")
+            raw_dirs = [(d["path"], d["fileid"]) for d in s["dirs"] if not is_os_meta(d["path"])]
+            raw_files = [(f["path"], f["fileid"]) for f in s["files"] if not is_os_meta(f["path"])]
+            if len(raw_dirs) != len({p for p, _ in raw_dirs}):
+                failures.append(f"{label} scan emitted duplicate directory paths on realdevid={dev}")
+            if len(raw_files) != len({p for p, _ in raw_files}):
+                failures.append(f"{label} scan emitted duplicate file paths on realdevid={dev}")
+            segs[dev] = {
+                "dirs": sorted(raw_dirs),
+                "files": sorted(raw_files),
+            }
+        return segs
+
+    if len(w_fwd["segments"]) != 2:
+        failures.append(f"crossing forward scan expected 2 raw segments, got {len(w_fwd['segments'])}")
+    if len(w_rev["segments"]) != 2:
+        failures.append(f"crossing reverse scan expected 2 raw segments, got {len(w_rev['segments'])}")
+    sig_fwd = canonical_signature(w_fwd, "cross_fwd")
+    sig_rev = canonical_signature(w_rev, "cross_rev")
+    if len(sig_fwd) != 2:
+        failures.append(f"crossing scan expected 2 segments, got {len(sig_fwd)}")
+    if sig_fwd != sig_rev:
+        failures.append("crossing scan canonical (realdevid, path, fileid) sets differed between forward and reverse order")
+
+    fwd_edges = [e for e in w_fwd["edges"] if e["entry"] == "nested_b"]
+    rev_edges = [e for e in w_rev["edges"] if e["entry"] == "nested_b"]
+    if (
+        len(fwd_edges) != 1
+        or fwd_edges[0]["disposition"] != "crossed"
+        or fwd_edges[0]["from_dev"] == fwd_edges[0]["to_dev"]
+    ):
+        failures.append(f"crossing scan expected crossed edge with distinct realdevid, got {fwd_edges}")
+    if fwd_edges != rev_edges:
+        failures.append(f"crossing scan edges differed between forward and reverse order: fwd={fwd_edges} rev={rev_edges}")
+
+    # Verify both root_a (fileid=2) and root_b (fileid=2) participated as distinct (realdevid, fileid)
+    dev_a = w_fwd["root"]["realdevid"]
+    dev_b = fwd_edges[0]["to_dev"] if fwd_edges else None
+    if dev_a == dev_b or dev_b is None:
+        failures.append(f"vol_a ({dev_a}) and vol_b ({dev_b}) did not produce distinct realdevids")
+    else:
+        dirs_a = dict(sig_fwd.get(dev_a, {}).get("dirs", []))
+        dirs_b = dict(sig_fwd.get(dev_b, {}).get("dirs", []))
+        files_a = dict(sig_fwd.get(dev_a, {}).get("files", []))
+        files_b = dict(sig_fwd.get(dev_b, {}).get("files", []))
+        if dirs_a.get(".") != root_a_ino or dirs_b.get("nested_b") != root_b_ino:
+            failures.append(f"root dir fileid mismatch: volA={dirs_a.get('.')} volB={dirs_b.get('nested_b')}")
+        if files_a != a_files_ino:
+            failures.append("vol_a regular-file manifest mismatch in crossing scan")
+        if files_b != b_files_ino:
+            failures.append("vol_b regular-file manifest mismatch in crossing scan")
+
+    observations = {
+        "vol_a_mount": vol_a.mount_line,
+        "vol_b_mount": vol_b.mount_line,
+        "root_a_ino": root_a_ino,
+        "root_b_ino": root_b_ino,
+        "colliding_file_inos": colliding_file_inos,
+        "walk_default": w_def,
+        "walk_cross_fwd": w_fwd,
+        "walk_cross_rev": w_rev,
+    }
+
+    if failures:
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.B_nested_mounts_and_collisions",
+            verdict="FAIL",
+            summary=f"G5 nested mount/collision validation failed ({len(failures)} failure(s))",
+            observations=observations,
+            details=failures + notes,
+        )
+    if root_a_ino != root_b_ino or not colliding_file_inos:
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.B_nested_mounts_and_collisions",
+            verdict="INCONCLUSIVE",
+            summary="No cross-volume inode collision occurred to test disambiguation",
+            observations=observations,
+            details=notes,
+        )
+    return ExperimentResult(
+        gate="G5",
+        experiment="G5.B_nested_mounts_and_collisions",
+        verdict="PASS",
+        summary=(
+            f"Nested APFS mounts separated cleanly by (realdevid, fileid); "
+            f"root collision ({root_a_ino}=={root_b_ino}) + {len(colliding_file_inos)} regular-file "
+            f"collisions disambiguated identically across forward/reverse order"
+        ),
+        observations=observations,
+        details=notes,
+    )
+
+
+def evaluate_g5_cursor_restart(
+    reopen_data: dict[str, Any] | None,
+    lseek_data: dict[str, Any] | None,
+    expected_names: set[str],
+) -> tuple[list[str], list[str], str]:
+    """Validate G5.C cursor-restart observations (reopen + lseek).
+
+    Returns (failures, notes, lseek_classification) where lseek_classification is one of:
+      - 'supported_exact'
+      - 'unsupported_errno'
+      - 'inconsistent_after_lseek_ok'
+      - 'prerequisite_not_met'
+      - 'harness_error'
+    """
+    failures: list[str] = []
+    notes: list[str] = []
+    n_expected = len(expected_names)
+
+    if reopen_data is None:
+        failures.append("g5-restart reopen returned no valid JSON payload")
+    else:
+        b1 = reopen_data.get("batch1_count", 0)
+        if b1 <= 0 or b1 >= n_expected:
+            failures.append(
+                f"g5-restart reopen prerequisite not met: batch1_count={b1} (expected 0 < b1 < {n_expected})"
+            )
+        if reopen_data.get("lseek_ret") is not None or reopen_data.get("lseek_errno") is not None:
+            failures.append(
+                f"g5-restart reopen unexpectedly reported non-null lseek fields: "
+                f"ret={reopen_data.get('lseek_ret')} errno={reopen_data.get('lseek_errno')}"
+            )
+        if reopen_data.get("bulk_errno") != 0:
+            failures.append(f"g5-restart reopen bulk_errno={reopen_data.get('bulk_errno')} != 0")
+        names = reopen_data.get("restart_names", [])
+        if (
+            reopen_data.get("restart_entry_count") != n_expected
+            or reopen_data.get("restart_unique_names") != n_expected
+            or len(names) != n_expected
+            or set(names) != expected_names
+        ):
+            failures.append(f"g5-restart reopen manifest mismatch: {reopen_data}")
+
+    if lseek_data is None:
+        failures.append("g5-restart lseek returned no valid JSON payload")
+        return failures, notes, "harness_error"
+
+    l_b1 = lseek_data.get("batch1_count", 0)
+    l_ret = lseek_data.get("lseek_ret")
+    l_err = lseek_data.get("lseek_errno")
+    l_bulk_err = lseek_data.get("bulk_errno")
+    l_names = lseek_data.get("restart_names", [])
+    l_count = lseek_data.get("restart_entry_count")
+    l_uniq = lseek_data.get("restart_unique_names")
+
+    if l_b1 <= 0 or l_b1 >= n_expected:
+        failures.append(
+            f"g5-restart lseek prerequisite not met: batch1_count={l_b1} (expected 0 < b1 < {n_expected})"
+        )
+        return failures, notes, "prerequisite_not_met"
+
+    if isinstance(l_ret, int) and l_ret < 0 and isinstance(l_err, int) and l_err != 0:
+        notes.append(
+            f"cursor restart lseek(0): unsupported_errno ret={l_ret} errno={l_err} "
+            f"({errno_mod.errorcode.get(l_err, '?')})"
+        )
+        return failures, notes, "unsupported_errno"
+
+    if l_ret == 0 and l_err == 0:
+        exact_ok = (
+            l_bulk_err == 0
+            and l_count == n_expected
+            and l_uniq == n_expected
+            and len(l_names) == n_expected
+            and set(l_names) == expected_names
+        )
+        if exact_ok:
+            notes.append(
+                f"cursor restart lseek(0): supported_exact batch1={l_b1} ret=0 errno=0 "
+                f"bulk_errno=0 entries={l_count} unique={l_uniq} exact_match=True"
+            )
+            return failures, notes, "supported_exact"
+        failures.append(
+            f"g5-restart lseek(0) returned 0 but post-seek enumeration was inconsistent: "
+            f"bulk_errno={l_bulk_err} entries={l_count} unique={l_uniq} expected={n_expected}"
+        )
+        return failures, notes, "inconsistent_after_lseek_ok"
+
+    failures.append(f"g5-restart lseek(0) returned unexpected status: ret={l_ret} errno={l_err}")
+    return failures, notes, "harness_error"
+
+
+def run_g5_races_and_restart_experiment(ctx: FixtureContext, probe_bin: Path) -> ExperimentResult:
+    vol = ctx.create_volume(
+        name="g5_races",
+        fs_type="APFS",
+        expected_fstype="apfs",
+        size="128m",
+        volname="APFSDuG5Races",
+        owners=True,
+    )
+    mnt = vol.mountpoint
+    vol.verify_still_mounted()
+
+    ext_sentinel = mnt / "external_sentinel"
+    ext_sentinel.mkdir(mode=0o755)
+    ext_sentinel_ino = os.lstat(ext_sentinel).st_ino
+    with open(ext_sentinel / "secret.bin", "wb") as fh:
+        fh.write(b"outside")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+    race_results: list[dict[str, Any]] = []
+    failures: list[str] = []
+    notes: list[str] = []
+
+    trial_idx = 0
+    for window in ("after-bulk", "after-lookup"):
+        for mutation in ("replace_dir", "replace_symlink", "unlink"):
+            trial_idx += 1
+            trial_root = mnt / f"race_t{trial_idx}"
+            trial_root.mkdir(mode=0o755)
+            target = trial_root / "target_dir"
+            target.mkdir(mode=0o755)
+            with open(target / "old.bin", "wb") as fh:
+                fh.write(b"old")
+                fh.flush()
+                os.fsync(fh.fileno())
+            old_ino = os.lstat(target).st_ino
+
+            alt = trial_root / "alt_dir"
+            alt.mkdir(mode=0o755)
+            with open(alt / "new.bin", "wb") as fh:
+                fh.write(b"new")
+                fh.flush()
+                os.fsync(fh.fileno())
+            new_ino = os.lstat(alt).st_ino
+
+            aside = trial_root / "aside_dir"
+            symlink_meta: dict[str, Any] = {}
+
+            def _mutate(
+                _ready: str,
+                *,
+                _mut: str = mutation,
+                _tgt: Path = target,
+                _alt: Path = alt,
+                _aside: Path = aside,
+                _smeta: dict[str, Any] = symlink_meta,
+            ) -> None:
+                vol.verify_still_mounted()
+                if _mut == "replace_dir":
+                    os.rename(_tgt, _aside)
+                    os.rename(_alt, _tgt)
+                elif _mut == "replace_symlink":
+                    os.rename(_tgt, _aside)
+                    os.symlink("../external_sentinel", _tgt)
+                    lst = os.lstat(_tgt)
+                    st = os.stat(_tgt)
+                    _smeta["link_ino"] = lst.st_ino
+                    _smeta["is_symlink"] = os.path.islink(_tgt)
+                    _smeta["resolved_ino"] = st.st_ino
+                    _smeta["resolved_is_dir"] = os.path.isdir(_tgt)
+                elif _mut == "unlink":
+                    os.rename(_tgt, _aside)
+
+            rc, data, ready, err = run_pipe_probe(
+                [str(probe_bin), "g5-race", str(trial_root), "target_dir", window],
+                _mutate,
+            )
+            race_results.append(
+                {
+                    "window": window,
+                    "mutation": mutation,
+                    "old_ino": old_ino,
+                    "new_ino": new_ino,
+                    "symlink_meta": symlink_meta or None,
+                    "rc": rc,
+                    "ready": ready,
+                    "data": data,
+                    "stderr": err,
+                }
+            )
+            if rc != 0 or data is None:
+                failures.append(f"race {window}/{mutation} failed (rc={rc}): {err}")
+                continue
+
+            if data.get("lookup_decode_error") is not None or data.get("open_decode_error") is not None:
+                failures.append(f"race {window}/{mutation}: unexpected decode error in {data}")
+            if data.get("bulk_fileid") != old_ino:
+                failures.append(f"race {window}/{mutation}: bulk_fileid {data.get('bulk_fileid')} != old_ino {old_ino}")
+
+            if mutation == "replace_dir":
+                if window == "after-bulk":
+                    if data.get("lookup_fileid") != new_ino or data.get("open_fileid") != new_ino:
+                        failures.append(f"race after-bulk/replace_dir expected new_ino={new_ino}, got {data}")
+                else:
+                    if data.get("lookup_fileid") != old_ino or data.get("open_fileid") != new_ino:
+                        failures.append(
+                            f"race after-lookup/replace_dir expected lookup={old_ino} open={new_ino}, got {data}"
+                        )
+            elif mutation == "replace_symlink":
+                # Independently verify symlink target prerequisite: target_dir is a symlink
+                # resolving to the live directory external_sentinel (so openat would succeed
+                # if O_NOFOLLOW were absent).
+                if (
+                    not symlink_meta.get("is_symlink")
+                    or not symlink_meta.get("resolved_is_dir")
+                    or symlink_meta.get("resolved_ino") != ext_sentinel_ino
+                ):
+                    failures.append(
+                        f"race {window}/replace_symlink fixture prerequisite failed: {symlink_meta}"
+                    )
+                if window == "after-bulk":
+                    if data.get("lookup_objtype") != 5 or data.get("lookup_fileid") != symlink_meta.get("link_ino"):
+                        failures.append(
+                            f"race after-bulk/replace_symlink expected lookup VLNK(5) with "
+                            f"link_ino={symlink_meta.get('link_ino')}, got {data}"
+                        )
+                else:
+                    if data.get("lookup_objtype") != 2 or data.get("lookup_fileid") != old_ino:
+                        failures.append(
+                            f"race after-lookup/replace_symlink expected lookup VDIR(2) with old_ino={old_ino}, got {data}"
+                        )
+                if data.get("open_errno") not in (errno_mod.ENOTDIR, errno_mod.ELOOP):
+                    failures.append(
+                        f"race {window}/replace_symlink expected open_errno in "
+                        f"(ENOTDIR={errno_mod.ENOTDIR}, ELOOP={errno_mod.ELOOP}), got {data.get('open_errno')}"
+                    )
+                elif data.get("open_fileid") is not None or data.get("open_fgetattr_errno") is not None:
+                    failures.append(
+                        f"race {window}/replace_symlink expected no opened FD after refusal, got {data}"
+                    )
+                else:
+                    notes.append(
+                        f"race {window}/replace_symlink: openat(O_DIRECTORY|O_NOFOLLOW) refused symlink to "
+                        f"live dir (ino={ext_sentinel_ino}) with errno={data.get('open_errno')} "
+                        f"({errno_mod.errorcode.get(data.get('open_errno', -1), '?')})"
+                    )
+            elif mutation == "unlink":
+                if window == "after-bulk":
+                    if (
+                        data.get("lookup_errno") != errno_mod.ENOENT
+                        or data.get("open_errno") != errno_mod.ENOENT
+                        or data.get("open_fgetattr_errno") is not None
+                    ):
+                        failures.append(f"race after-bulk/unlink expected ENOENT on lookup & open, got {data}")
+                else:
+                    if (
+                        data.get("lookup_errno") != 0
+                        or data.get("lookup_fileid") != old_ino
+                        or data.get("open_errno") != errno_mod.ENOENT
+                        or data.get("open_fgetattr_errno") is not None
+                    ):
+                        failures.append(
+                            f"race after-lookup/unlink expected lookup=0/fileid={old_ino} open=ENOENT, got {data}"
+                        )
+
+    # Cursor restart (reopen vs. lseek) on a 24-file directory
+    restart_dir = mnt / "restart_dir"
+    restart_dir.mkdir(mode=0o755)
+    restart_expected = {f"item_{i:02d}.bin" for i in range(24)}
+    for nm in sorted(restart_expected):
+        with open(restart_dir / nm, "wb") as fh:
+            fh.write(b"r")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    rc_reopen, out_reopen, err_reopen = run_cmd([str(probe_bin), "g5-restart", str(restart_dir), "reopen"])
+    rc_lseek, out_lseek, err_lseek = run_cmd([str(probe_bin), "g5-restart", str(restart_dir), "lseek"])
+
+    reopen_data = json.loads(out_reopen) if rc_reopen == 0 and out_reopen.strip() else None
+    lseek_data = json.loads(out_lseek) if rc_lseek == 0 and out_lseek.strip() else None
+
+    if rc_reopen != 0:
+        failures.append(f"g5-restart reopen exited {rc_reopen}: {err_reopen.strip()}")
+    if rc_lseek != 0:
+        failures.append(f"g5-restart lseek exited {rc_lseek}: {err_lseek.strip()}")
+    restart_failures, restart_notes, lseek_class = evaluate_g5_cursor_restart(
+        reopen_data, lseek_data, restart_expected
+    )
+    failures.extend(restart_failures)
+    notes.extend(restart_notes)
+
+    observations = {
+        "mount_line": vol.mount_line,
+        "ext_sentinel_ino": ext_sentinel_ino,
+        "race_trials": race_results,
+        "restart_reopen": reopen_data,
+        "restart_lseek": lseek_data,
+        "lseek_classification": lseek_class,
+    }
+    if failures:
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.C_races_and_cursor_restart",
+            verdict="FAIL",
+            summary=f"G5 race/restart validation failed ({len(failures)} failure(s))",
+            observations=observations,
+            details=failures + notes,
+        )
+    return ExperimentResult(
+        gate="G5",
+        experiment="G5.C_races_and_cursor_restart",
+        verdict="PASS",
+        summary=(
+            "All 6 deterministic bulk->lookup and lookup->open race trials and "
+            "cursor restart (reopen + lseek observation) passed"
+        ),
+        observations=observations,
+        details=notes,
+    )
+
+
+def run_g5_mode_and_acl_denial_experiment(ctx: FixtureContext, probe_bin: Path) -> ExperimentResult:
+    vol = ctx.create_volume(
+        name="g5_deny",
+        fs_type="APFS",
+        expected_fstype="apfs",
+        size="128m",
+        volname="APFSDuG5Deny",
+        owners=True,
+    )
+    mnt = vol.mountpoint
+    vol.verify_still_mounted()
+
+    scan = mnt / "scan"
+    scan.mkdir(mode=0o755)
+
+    deny_mode = scan / "deny_mode"
+    deny_acl = scan / "deny_acl"
+    a_dir = scan / "a"
+    b_dir = a_dir / "b"
+    deny_nested = b_dir / "deny_nested"
+    ok_sibling = a_dir / "ok_sibling"
+    ok_top = scan / "ok_top"
+
+    for d in (deny_mode, deny_acl, a_dir, b_dir, deny_nested, ok_sibling, ok_top):
+        d.mkdir(mode=0o755, exist_ok=True)
+    for fpath in (
+        deny_mode / "hidden.bin",
+        deny_acl / "hidden.bin",
+        deny_nested / "hidden.bin",
+        ok_sibling / "twin.bin",
+        ok_top / "twin.bin",
+    ):
+        with open(fpath, "wb") as fh:
+            fh.write(b"payload")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    current_user = pwd.getpwuid(os.getuid()).pw_name
+    acl_applied = False
+    acl_err = ""
+    rc = -1
+    out = ""
+    err = ""
+    try:
+        os.chmod(deny_mode, 0o000)
+        os.chmod(deny_nested, 0o000)
+        # Keep deny_acl mode at 0755 so denial proves ACL enforcement independently of POSIX mode
+        rc_acl, _, err_acl = run_cmd(
+            ["chmod", "+a", f"user:{current_user} deny list,search", str(deny_acl)]
+        )
+        if rc_acl != 0:
+            acl_err = err_acl.strip()
+        else:
+            acl_applied = True
+            rc, out, err = run_cmd([str(probe_bin), "g5-walk", str(scan)])
+    finally:
+        if acl_applied:
+            run_cmd(["chmod", "-N", str(deny_acl)])
+        for d in (deny_nested, deny_mode):
+            try:
+                if d.exists():
+                    os.chmod(d, 0o700)
+            except OSError:
+                pass
+
+    if not acl_applied:
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.D_mode_and_acl_denial",
+            verdict="INCONCLUSIVE",
+            summary=f"chmod +a failed to apply ACL on disposable APFS image: {acl_err}",
+            observations={"mount_line": vol.mount_line, "acl_error": acl_err},
+        )
+    if rc != 0 or not out.strip():
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.D_mode_and_acl_denial",
+            verdict="ERROR",
+            summary=f"g5-walk failed on denial fixture (exit {rc})",
+            observations={"stderr": err.strip(), "stdout": out.strip()[:1000]},
+        )
+
+    walk = json.loads(out)
+    failures: list[str] = []
+    notes: list[str] = []
+
+    raw_errors = walk.get("errors", [])
+    err_by_path: dict[str, dict[str, Any]] = {}
+    for e in raw_errors:
+        epath = e.get("path", "")
+        if epath in err_by_path:
+            failures.append(f"Duplicate error recorded for path {epath!r}: {e}")
+        err_by_path[epath] = e
+
+    raw_visited_files = [f["path"] for s in walk.get("segments", []) for f in s["files"]]
+    visited_files = set(raw_visited_files)
+    if len(raw_visited_files) != len(visited_files):
+        failures.append(
+            f"Duplicate visited file paths reported ({len(raw_visited_files)} vs {len(visited_files)} unique)"
+        )
+    partial_dirs = set(walk.get("partial_dirs", []))
+
+    expected_denied = ("deny_mode", "deny_acl", "a/b/deny_nested")
+    if set(err_by_path.keys()) != set(expected_denied):
+        failures.append(f"Unexpected error path set: got {sorted(err_by_path.keys())} expected {sorted(expected_denied)}")
+    for dpath in expected_denied:
+        e = err_by_path.get(dpath)
+        if e is None:
+            failures.append(f"Expected openat error on {dpath}, got none")
+        else:
+            notes.append(f"{dpath}: operation={e['operation']} errno={e['errno']}")
+            if e.get("operation") != "openat":
+                failures.append(f"{dpath}: expected operation='openat', got {e.get('operation')!r}")
+            if e["errno"] not in (errno_mod.EACCES, errno_mod.EPERM):
+                failures.append(f"{dpath}: expected EACCES/EPERM, got errno={e['errno']}")
+
+    for forbidden in ("deny_mode/hidden.bin", "deny_acl/hidden.bin", "a/b/deny_nested/hidden.bin"):
+        if forbidden in visited_files:
+            failures.append(f"Denied file {forbidden} was unexpectedly visited")
+
+    expected_ok = {"ok_top/twin.bin", "a/ok_sibling/twin.bin"}
+    if visited_files != expected_ok:
+        failures.append(f"Readable sibling mismatch: got {sorted(visited_files)} expected {sorted(expected_ok)}")
+
+    expected_partial = {".", "a", "a/b"}
+    if partial_dirs != expected_partial:
+        failures.append(f"Ancestor partial propagation mismatch: got {sorted(partial_dirs)} expected {sorted(expected_partial)}")
+
+    observations = {
+        "mount_line": vol.mount_line,
+        "walk": walk,
+    }
+    if failures:
+        return ExperimentResult(
+            gate="G5",
+            experiment="G5.D_mode_and_acl_denial",
+            verdict="FAIL",
+            summary=f"G5 mode/ACL denial validation failed ({len(failures)} failure(s))",
+            observations=observations,
+            details=failures + notes,
+        )
+    return ExperimentResult(
+        gate="G5",
+        experiment="G5.D_mode_and_acl_denial",
+        verdict="PASS",
+        summary=(
+            "POSIX mode (chmod 000) and macOS ACL (chmod +a) denials preserved original errnos, "
+            "spared readable siblings, and propagated partial through ancestors (a/b -> a -> .)"
+        ),
+        observations=observations,
+        details=notes,
+    )
+
+
 def collect_host_context() -> dict[str, str]:
     ctx: dict[str, str] = {"uid": str(os.getuid())}
     for key, argv, env in (
@@ -1510,6 +2328,11 @@ def main() -> int:
                     owners=False,
                 )
             )
+        if "g5" in gates:
+            results.append(run_g5_host_ext_experiment(probe_bin))
+            results.append(run_g5_nested_mounts_experiment(ctx, probe_bin))
+            results.append(run_g5_races_and_restart_experiment(ctx, probe_bin))
+            results.append(run_g5_mode_and_acl_denial_experiment(ctx, probe_bin))
     except KeyboardInterrupt as exc:
         interrupted = True
         error_msg = f"Interrupted: {exc}"
