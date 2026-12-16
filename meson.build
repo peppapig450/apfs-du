@@ -85,7 +85,13 @@ foreach name, src : phase0_unit_tests
 endforeach
 
 phase0_tools = {
-  'phase0_probe': 'tools/phase0/phase0_probe.cpp',
+  'phase0_probe': [
+    'tools/phase0/phase0_probe.cpp',
+    'tools/phase0/probe/common.cpp',
+    'tools/phase0/probe/g1_atime.cpp',
+    'tools/phase0/probe/g2_enumeration.cpp',
+    'tools/phase0/probe/g5_firmlink.cpp',
+  ],
   'clone_helper': 'tools/phase0/clone_helper.cpp',
   'fstatfs_sampler': 'tools/phase0/fstatfs_sampler.cpp',
   'setxattr_helper': 'tools/phase0/setxattr_helper.cpp',
