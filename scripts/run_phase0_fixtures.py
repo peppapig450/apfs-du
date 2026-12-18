@@ -30,6 +30,7 @@ import json
 import os
 import plistlib
 import pwd
+import re
 import select
 import shlex
 import shutil
@@ -921,6 +922,557 @@ def run_pipe_vanish_probe(
     )
 
 
+# Darwin attribute bit constants (from <sys/attr.h>) used by G2 acceptance helpers.
+ATTR_CMN_DEVID = 0x00000002
+ATTR_CMN_FSID = 0x00000004
+ATTR_CMN_OBJTYPE = 0x00000008
+ATTR_CMN_CHGTIME = 0x00000800
+ATTR_CMN_FLAGS = 0x00040000
+ATTR_CMN_FILEID = 0x02000000
+ATTR_CMN_ERROR = 0x20000000
+
+ATTR_DIR_MOUNTSTATUS = 0x00000004
+
+ATTR_FILE_LINKCOUNT = 0x00000001
+ATTR_FILE_TOTALSIZE = 0x00000002
+ATTR_FILE_ALLOCSIZE = 0x00000004
+ATTR_FILE_DATALENGTH = 0x00000200
+ATTR_FILE_DATAALLOCSIZE = 0x00000400
+ATTR_FILE_RSRCLENGTH = 0x00001000
+ATTR_FILE_RSRCALLOCSIZE = 0x00002000
+
+ATTR_CMNEXT_PRIVATESIZE = 0x00000008
+ATTR_CMNEXT_NOFIRMLINKPATH = 0x00000020
+ATTR_CMNEXT_REALDEVID = 0x00000040
+ATTR_CMNEXT_REALFSID = 0x00000080
+ATTR_CMNEXT_CLONEID = 0x00000100
+ATTR_CMNEXT_EXT_FLAGS = 0x00000200
+ATTR_CMNEXT_CLONE_REFCNT = 0x00001000
+
+EXFAT_KNOWN_NON_NATIVE_FILE_MASK = ATTR_FILE_RSRCLENGTH | ATTR_FILE_RSRCALLOCSIZE
+KNOWN_XNU_PACK_INVAL_EXT_MASK = (
+    ATTR_CMNEXT_PRIVATESIZE
+    | ATTR_CMNEXT_REALDEVID
+    | ATTR_CMNEXT_REALFSID
+    | ATTR_CMNEXT_CLONEID
+    | ATTR_CMNEXT_EXT_FLAGS
+    | ATTR_CMNEXT_CLONE_REFCNT
+)
+
+_CMN_BIT_TO_FIELD = {
+    ATTR_CMN_DEVID: "devid",
+    ATTR_CMN_FSID: "fsid",
+    ATTR_CMN_OBJTYPE: "objtype",
+    ATTR_CMN_CHGTIME: "chgtime",
+    ATTR_CMN_FLAGS: "flags",
+    ATTR_CMN_FILEID: "fileid",
+}
+_DIR_BIT_TO_FIELD = {
+    ATTR_DIR_MOUNTSTATUS: "mountstatus",
+}
+_FILE_BIT_TO_FIELD = {
+    ATTR_FILE_LINKCOUNT: "linkcount",
+    ATTR_FILE_TOTALSIZE: "totalsize",
+    ATTR_FILE_ALLOCSIZE: "allocsize",
+    ATTR_FILE_DATALENGTH: "datalength",
+    ATTR_FILE_DATAALLOCSIZE: "dataallocsize",
+    ATTR_FILE_RSRCLENGTH: "rsrclength",
+    ATTR_FILE_RSRCALLOCSIZE: "rsrcallocsize",
+}
+_EXT_BIT_TO_FIELD = {
+    ATTR_CMNEXT_PRIVATESIZE: "privatesize",
+    ATTR_CMNEXT_NOFIRMLINKPATH: "nofirmlinkpath",
+    ATTR_CMNEXT_REALDEVID: "realdevid",
+    ATTR_CMNEXT_REALFSID: "realfsid",
+    ATTR_CMNEXT_CLONEID: "cloneid",
+    ATTR_CMNEXT_EXT_FLAGS: "ext_flags",
+    ATTR_CMNEXT_CLONE_REFCNT: "clone_refcnt",
+}
+
+
+def parse_hex_mask(raw: Any) -> int:
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        return int(raw, 16)
+    return 0
+
+
+def parse_fstatfs_fsid(fstatfs_info: dict[str, str]) -> tuple[int, int] | None:
+    raw = fstatfs_info.get("f_fsid", "")
+    m = re.search(r"\((-?\d+),(-?\d+)\)", raw)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def classify_populated_dir(
+    actual_names: list[str],
+    logical_manifest_names: set[str],
+    *,
+    allow_appledouble: bool,
+) -> tuple[set[str], list[str], list[str]]:
+    """Validate independently captured on-disk directory contents against logical manifest.
+
+    Returns (expected_on_disk_names, appledouble_sidecars, failures).
+    """
+    failures: list[str] = []
+    if len(actual_names) != len(set(actual_names)):
+        failures.append("populated directory listing contained duplicate names")
+    actual_set = set(actual_names)
+    missing = sorted(logical_manifest_names - actual_set)
+    if missing:
+        failures.append(f"populated directory missing logical manifest entries: {missing}")
+
+    extra = sorted(actual_set - logical_manifest_names)
+    sidecars: list[str] = []
+    unexpected_extra: list[str] = []
+    for name in extra:
+        if allow_appledouble and name.startswith("._") and name[2:] in logical_manifest_names:
+            sidecars.append(name)
+        else:
+            unexpected_extra.append(name)
+    if unexpected_extra:
+        failures.append(f"populated directory contained unexpected extra entries: {unexpected_extra}")
+    return actual_set, sidecars, failures
+
+
+def evaluate_g2_bulk_sweep(
+    bulk_sweep: list[dict[str, Any]],
+    expected_on_disk_names: set[str],
+    *,
+    fs_key: str,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """Validate G2 buffer-size sweep with monotone phase checks and multi-batch coverage."""
+    failures: list[str] = []
+    notes: list[str] = []
+    einval_sizes: list[int] = []
+    erange_sizes: list[int] = []
+    ok_sizes: list[int] = []
+    pre_erange_counts: dict[str, int] = {}
+    multibatch_seen = False
+
+    # Phase progression across ascending buffer sizes:
+    #   0 = EINVAL (allowed only on hfsj strictly below ERANGE/OK)
+    #   1 = ERANGE
+    #   2 = OK
+    phase = 0
+    for row in sorted(bulk_sweep, key=lambda r: int(r["buf_size"])):
+        sz = int(row["buf_size"])
+        st = row.get("status")
+        err = row.get("errno")
+        if st == "errno" and err == errno_mod.EINVAL:
+            if fs_key != "hfsj":
+                failures.append(f"bulk_sweep buf={sz}: unexpected EINVAL on {fs_key}")
+            elif phase > 0:
+                failures.append(
+                    f"bulk_sweep buf={sz}: non-monotone EINVAL after ERANGE/OK phase"
+                )
+            if int(row.get("entry_count", 0)) != 0:
+                failures.append(
+                    f"bulk_sweep buf={sz}: EINVAL row unexpectedly returned {row.get('entry_count')} entries"
+                )
+            einval_sizes.append(sz)
+        elif st == "errno" and err == errno_mod.ERANGE:
+            if phase > 1:
+                failures.append(f"bulk_sweep buf={sz}: non-monotone ERANGE after OK phase")
+            phase = max(phase, 1)
+            erange_sizes.append(sz)
+            ec = int(row.get("entry_count", 0))
+            if ec > 0:
+                pre_erange_counts[str(sz)] = ec
+                pre_names = row.get("names", [])
+                if (
+                    len(pre_names) != len(set(pre_names))
+                    or int(row.get("unique_names", 0)) != ec
+                    or not set(pre_names).issubset(expected_on_disk_names)
+                ):
+                    failures.append(
+                        f"bulk_sweep buf={sz}: pre-ERANGE names inconsistent with expected directory set"
+                    )
+        elif st == "ok":
+            phase = 2
+            ok_sizes.append(sz)
+            if int(row.get("batches", 0)) > 1:
+                multibatch_seen = True
+            got_names = row.get("names", [])
+            got_set = set(got_names)
+            if (
+                len(got_names) != len(got_set)
+                or row.get("entry_count") != len(expected_on_disk_names)
+                or row.get("unique_names") != len(expected_on_disk_names)
+            ):
+                failures.append(
+                    f"bulk_sweep buf={sz}: count={row.get('entry_count')} "
+                    f"unique={row.get('unique_names')} != expected {len(expected_on_disk_names)}"
+                )
+            elif got_set != expected_on_disk_names:
+                failures.append(
+                    f"bulk_sweep buf={sz}: name set mismatch "
+                    f"missing={sorted(expected_on_disk_names - got_set)} "
+                    f"extra={sorted(got_set - expected_on_disk_names)}"
+                )
+        else:
+            failures.append(f"bulk_sweep buf={sz}: unexpected status={st} errno={err}")
+
+    if fs_key == "hfsj":
+        if not erange_sizes:
+            failures.append(
+                f"bulk_sweep: expected at least one ERANGE trial on hfsj, got einval={einval_sizes}"
+            )
+    else:
+        if 16 not in erange_sizes or 24 not in erange_sizes:
+            failures.append(
+                f"bulk_sweep: expected ERANGE at 16/24 B, got erange_sizes={erange_sizes}"
+            )
+    if 65536 not in ok_sizes or 1048576 not in ok_sizes:
+        failures.append(f"bulk_sweep: expected ok at 64 KiB and 1 MiB, got ok_sizes={ok_sizes}")
+    if not multibatch_seen:
+        failures.append("bulk_sweep: no buffer size exercised multi-batch (>1) enumeration")
+
+    summary = {
+        "einval_sizes": einval_sizes,
+        "erange_sizes": erange_sizes,
+        "ok_sizes": ok_sizes,
+        "multibatch_seen": multibatch_seen,
+        "pre_erange_counts": pre_erange_counts,
+    }
+    if einval_sizes:
+        notes.append(f"hfsj empirical small-buffer EINVAL sizes: {einval_sizes}")
+    return failures, notes, summary
+
+
+def evaluate_g2_pack_inval_pair(
+    mask_name: str,
+    cls: str,
+    default_rep: dict[str, Any] | None,
+    pack_inval_rep: dict[str, Any],
+    *,
+    fs_key: str,
+    vol_caps: dict[str, Any] | None,
+    expected_fsid_pair: tuple[int, int] | None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Compare default vs. FSOPT_PACK_INVAL_ATTRS bulk representative records.
+
+    Strictly enforces full equality on APFS. On HFS+J and ExFAT, restricts
+    permitted mask flips strictly to substantiated XNU/FSKit anomalies while
+    failing on any common/dir/supported-field discrepancy or garbage value.
+    """
+    failures: list[str] = []
+    anomalies: list[dict[str, Any]] = []
+
+    if fs_key == "apfs":
+        if pack_inval_rep.get("default_vs_pack_inval_match") is not True:
+            failures.append(f"mask {mask_name} ({cls}): default vs pack_inval decoded mismatch")
+        return failures, anomalies
+
+    if default_rep is None or default_rep.get("status") != "ok":
+        failures.append(f"mask {mask_name} ({cls}): missing default representative for pack_inval comparison")
+        return failures, anomalies
+
+    def_ret = default_rep.get("bulk_ret") or {}
+    inv_ret = pack_inval_rep.get("bulk_ret") or {}
+    def_vals = default_rep.get("bulk_vals") or {}
+    inv_vals = pack_inval_rep.get("bulk_vals") or {}
+
+    def_cmn = parse_hex_mask(def_ret.get("cmn", 0))
+    inv_cmn = parse_hex_mask(inv_ret.get("cmn", 0))
+    def_vol = parse_hex_mask(def_ret.get("vol", 0))
+    inv_vol = parse_hex_mask(inv_ret.get("vol", 0))
+    def_dir = parse_hex_mask(def_ret.get("dir", 0))
+    inv_dir = parse_hex_mask(inv_ret.get("dir", 0))
+    def_file = parse_hex_mask(def_ret.get("file", 0))
+    inv_file = parse_hex_mask(inv_ret.get("file", 0))
+    def_ext = parse_hex_mask(def_ret.get("ext", 0))
+    inv_ext = parse_hex_mask(inv_ret.get("ext", 0))
+
+    if (def_cmn & ~ATTR_CMN_ERROR) != (inv_cmn & ~ATTR_CMN_ERROR):
+        failures.append(
+            f"mask {mask_name} ({cls}): commonattr mask mismatch default=0x{def_cmn:08x} "
+            f"pack_inval=0x{inv_cmn:08x}"
+        )
+    if (def_vals.get("entry_error") or 0) != (inv_vals.get("entry_error") or 0):
+        failures.append(
+            f"mask {mask_name} ({cls}): entry_error mismatch "
+            f"default={def_vals.get('entry_error')!r} pack_inval={inv_vals.get('entry_error')!r}"
+        )
+    if def_vol != inv_vol or def_dir != inv_dir:
+        failures.append(
+            f"mask {mask_name} ({cls}): vol/dir mask mismatch default=(0x{def_vol:08x},0x{def_dir:08x}) "
+            f"pack_inval=(0x{inv_vol:08x},0x{inv_dir:08x})"
+        )
+    if (def_file & ~inv_file) != 0 or (def_ext & ~inv_ext) != 0:
+        failures.append(
+            f"mask {mask_name} ({cls}): attribute bit returned in default dropped in pack_inval "
+            f"(file=0x{def_file & ~inv_file:08x}, ext=0x{def_ext & ~inv_ext:08x})"
+        )
+
+    # Every attribute returned in default must decode to the exact same value in pack_inval.
+    is_hardlinked = (def_vals.get("linkcount") or 1) > 1 or (inv_vals.get("linkcount") or 1) > 1
+    for mask_bits, field_map in (
+        (def_cmn, _CMN_BIT_TO_FIELD),
+        (def_dir, _DIR_BIT_TO_FIELD),
+        (def_file, _FILE_BIT_TO_FIELD),
+        (def_ext, _EXT_BIT_TO_FIELD),
+    ):
+        for bit, fname in field_map.items():
+            if (mask_bits & bit) == 0:
+                continue
+            dv = def_vals.get(fname)
+            iv = inv_vals.get(fname)
+            if fname == "nofirmlinkpath" and is_hardlinked:
+                if bool(dv) != bool(iv):
+                    failures.append(
+                        f"mask {mask_name} ({cls}): default-returned {fname} presence mismatch"
+                    )
+            elif dv != iv:
+                failures.append(
+                    f"mask {mask_name} ({cls}): default-returned {fname} value mismatch "
+                    f"default={dv!r} pack_inval={iv!r}"
+                )
+
+    # Check added fileattr bits (substantiated only for ExFAT non-native resource-fork bits == 0).
+    added_file = inv_file & ~def_file
+    if added_file != 0:
+        native_file = parse_hex_mask(((vol_caps or {}).get("nativeattr") or {}).get("file", 0))
+        if (
+            fs_key != "exfat"
+            or (added_file & ~EXFAT_KNOWN_NON_NATIVE_FILE_MASK) != 0
+            or (added_file & native_file) != 0
+        ):
+            failures.append(
+                f"mask {mask_name} ({cls}): unexpected fileattr bits added in pack_inval "
+                f"added=0x{added_file:08x} native=0x{native_file:08x}"
+            )
+        else:
+            for bit, fname in _FILE_BIT_TO_FIELD.items():
+                if (added_file & bit) == 0:
+                    continue
+                iv = inv_vals.get(fname)
+                if iv != 0:
+                    failures.append(
+                        f"mask {mask_name} ({cls}): ExFAT pack_inval non-native {fname} "
+                        f"expected 0, got {iv!r}"
+                    )
+                else:
+                    anomalies.append(
+                        {
+                            "mask": mask_name,
+                            "class": cls,
+                            "group": "file",
+                            "field": fname,
+                            "bit": f"0x{bit:08x}",
+                            "pack_inval_value": iv,
+                        }
+                    )
+
+    # Check added forkattr (ATTR_CMNEXT_*) bits (substantiated XNU vfs_attr_pack_internal bug).
+    added_ext = inv_ext & ~def_ext
+    if added_ext != 0:
+        if (added_ext & ~KNOWN_XNU_PACK_INVAL_EXT_MASK) != 0:
+            failures.append(
+                f"mask {mask_name} ({cls}): unexpected ext bits added in pack_inval "
+                f"added=0x{added_ext:08x}"
+            )
+        else:
+            for bit, fname in _EXT_BIT_TO_FIELD.items():
+                if (added_ext & bit) == 0:
+                    continue
+                iv = inv_vals.get(fname)
+                if bit == ATTR_CMNEXT_REALDEVID:
+                    allowed = {0}
+                    if expected_fsid_pair is not None:
+                        allowed.add(expected_fsid_pair[0])
+                    if iv not in allowed:
+                        failures.append(
+                            f"mask {mask_name} ({cls}): pack_inval {fname} value {iv!r} "
+                            f"not in allowed {sorted(allowed)}"
+                        )
+                        continue
+                elif bit == ATTR_CMNEXT_REALFSID:
+                    allowed_fsids = [[0, 0]]
+                    if expected_fsid_pair is not None:
+                        allowed_fsids.append([expected_fsid_pair[0], expected_fsid_pair[1]])
+                    if iv not in allowed_fsids:
+                        failures.append(
+                            f"mask {mask_name} ({cls}): pack_inval {fname} value {iv!r} "
+                            f"not in allowed {allowed_fsids}"
+                        )
+                        continue
+                elif iv != 0:
+                    failures.append(
+                        f"mask {mask_name} ({cls}): pack_inval unsupported {fname} "
+                        f"expected 0, got {iv!r}"
+                    )
+                    continue
+                anomalies.append(
+                    {
+                        "mask": mask_name,
+                        "class": cls,
+                        "group": "ext",
+                        "field": fname,
+                        "bit": f"0x{bit:08x}",
+                        "pack_inval_value": iv,
+                    }
+                )
+
+    return failures, anomalies
+
+
+def evaluate_g2_entries_identity(
+    entries: list[dict[str, Any]],
+    manifest: dict[str, dict[str, Any]],
+    expected_on_disk_names: set[str],
+    appledouble_sidecars: list[str],
+    *,
+    fs_key: str,
+    vol_caps: dict[str, Any] | None,
+    has_hardlinks: bool,
+) -> tuple[list[str], list[str], list[dict[str, Any]], int]:
+    """Validate 3-API entry set, metadata, and fileid/st_ino identity invariants."""
+    failures: list[str] = []
+    notes: list[str] = []
+    ephemeral_zero_byte_fileids: list[dict[str, Any]] = []
+    seen_names: list[str] = []
+    by_name: dict[str, dict[str, Any]] = {}
+    objtype_map = {1: "reg", 2: "dir", 5: "lnk"}
+    alloc_diffs = 0
+
+    for ent in entries:
+        nm = ent["name"]
+        seen_names.append(nm)
+        by_name[nm] = ent
+
+    if len(seen_names) != len(set(seen_names)):
+        failures.append("3-API bulk entries contained duplicate names")
+    if set(seen_names) != expected_on_disk_names:
+        failures.append(
+            f"3-API entry set mismatch: missing={sorted(expected_on_disk_names - set(seen_names))} "
+            f"extra={sorted(set(seen_names) - expected_on_disk_names)}"
+        )
+
+    pid_state = (vol_caps or {}).get("persistent_object_ids_state", "unknown")
+    persistent_ids_supported = pid_state == "valid_supported"
+
+    stable_fileids: set[int] = set()
+    expected_stable_entries = 0
+    non_apfs_single_diffs = 0
+
+    for nm, exp in manifest.items():
+        ent = by_name.get(nm)
+        if ent is None:
+            continue
+        b = ent["bulk"]
+        f = ent["fstatat"]
+        if f.get("errno") != 0:
+            failures.append(f"entry {nm}: fstatat errno={f.get('errno')}")
+            continue
+        if ent["single_status"] != "ok":
+            failures.append(f"entry {nm}: single_status={ent['single_status']} errno={ent['single_errno']}")
+        if not ent["bulk_single_match"]:
+            if fs_key == "apfs":
+                failures.append(f"entry {nm}: bulk vs single decoded mismatch on APFS")
+            else:
+                non_apfs_single_diffs += 1
+
+        got_bulk_type = objtype_map.get(b.get("objtype"))
+        if got_bulk_type != exp["type"] or f.get("type") != exp["type"]:
+            failures.append(
+                f"entry {nm}: type mismatch manifest={exp['type']} bulk={got_bulk_type} "
+                f"fstatat={f.get('type')}"
+            )
+
+        bulk_fid = b.get("fileid")
+        stat_ino = f.get("st_ino")
+        is_exfat_zero_byte_reg = (
+            fs_key == "exfat"
+            and not persistent_ids_supported
+            and exp["type"] == "reg"
+            and exp["size"] == 0
+        )
+
+        if bulk_fid is None or bulk_fid == 0:
+            failures.append(f"entry {nm}: fileid missing or zero ({bulk_fid})")
+        elif stat_ino is None or stat_ino == 0:
+            failures.append(f"entry {nm}: fstatat st_ino missing or zero ({stat_ino})")
+        elif is_exfat_zero_byte_reg:
+            if bulk_fid != stat_ino:
+                ephemeral_zero_byte_fileids.append(
+                    {"name": nm, "bulk_fileid": bulk_fid, "fstatat_st_ino": stat_ino}
+                )
+        else:
+            expected_stable_entries += 1
+            if bulk_fid != stat_ino:
+                failures.append(f"entry {nm}: fileid {bulk_fid} != st_ino {stat_ino}")
+            else:
+                stable_fileids.add(int(bulk_fid))
+
+        if exp["type"] == "reg":
+            if b.get("totalsize") != exp["size"] or f.get("st_size") != exp["size"]:
+                failures.append(
+                    f"entry {nm}: size mismatch manifest={exp['size']} bulk={b.get('totalsize')} "
+                    f"fstatat={f.get('st_size')}"
+                )
+            if b.get("linkcount") is not None and b.get("linkcount") != f.get("st_nlink"):
+                failures.append(
+                    f"entry {nm}: linkcount {b.get('linkcount')} != st_nlink {f.get('st_nlink')}"
+                )
+            if b.get("allocsize") is not None and b.get("allocsize") != f.get("st_blocks_bytes"):
+                alloc_diffs += 1
+        elif exp["type"] == "dir":
+            if b.get("ret", {}).get("file") != "0x00000000":
+                failures.append(f"dir {nm}: unexpected fileattr returned mask {b.get('ret', {}).get('file')}")
+
+    # Validate any OS-generated AppleDouble sidecars (must be non-empty regular files with stable IDs).
+    for sc in appledouble_sidecars:
+        ent = by_name.get(sc)
+        if ent is None:
+            continue
+        b = ent["bulk"]
+        f = ent["fstatat"]
+        if f.get("errno") != 0:
+            failures.append(f"sidecar {sc}: fstatat errno={f.get('errno')}")
+            continue
+        if ent["single_status"] != "ok":
+            failures.append(f"sidecar {sc}: single_status={ent['single_status']} errno={ent['single_errno']}")
+        if b.get("objtype") != 1 or f.get("type") != "reg" or (b.get("totalsize") or 0) <= 0:
+            failures.append(
+                f"sidecar {sc}: expected non-empty regular file, got objtype={b.get('objtype')} "
+                f"fstatat_type={f.get('type')} totalsize={b.get('totalsize')}"
+            )
+        bulk_fid = b.get("fileid")
+        stat_ino = f.get("st_ino")
+        expected_stable_entries += 1
+        if bulk_fid is None or bulk_fid == 0 or stat_ino is None or stat_ino == 0:
+            failures.append(f"sidecar {sc}: missing/zero fileid={bulk_fid} st_ino={stat_ino}")
+        elif bulk_fid != stat_ino:
+            failures.append(f"sidecar {sc}: fileid {bulk_fid} != st_ino {stat_ino}")
+        else:
+            stable_fileids.add(int(bulk_fid))
+
+    expected_distinct_stable_ids = expected_stable_entries - (1 if has_hardlinks else 0)
+    if len(stable_fileids) != expected_distinct_stable_ids:
+        failures.append(
+            f"distinct stable fileid count {len(stable_fileids)} != expected {expected_distinct_stable_ids}"
+        )
+    if non_apfs_single_diffs:
+        notes.append(f"non-APFS 3-API bulk_single_match=False count: {non_apfs_single_diffs}")
+    if ephemeral_zero_byte_fileids:
+        notes.append(
+            f"ExFAT ephemeral 0-byte fileid drift count: {len(ephemeral_zero_byte_fileids)} "
+            f"(persistent_object_ids_state={pid_state})"
+        )
+
+    if has_hardlinks and "hl_a.bin" in by_name and "hl_b.bin" in by_name:
+        id_a = by_name["hl_a.bin"]["bulk"].get("fileid")
+        id_b = by_name["hl_b.bin"]["bulk"].get("fileid")
+        lc_a = by_name["hl_a.bin"]["bulk"].get("linkcount")
+        if id_a != id_b or lc_a != 2:
+            failures.append(f"hardlink check failed: id_a={id_a} id_b={id_b} linkcount={lc_a}")
+
+    return failures, notes, ephemeral_zero_byte_fileids, alloc_diffs
+
+
 def run_g2_fs_experiment(
     ctx: FixtureContext,
     probe_bin: Path,
@@ -1054,6 +1606,10 @@ def run_g2_fs_experiment(
 
         vol.verify_still_mounted()
 
+        # Independently capture the actual populated directory contents (including any
+        # OS-generated AppleDouble ._* sidecars on ExFAT) before invoking the C++ probe.
+        populated_dir_names = sorted(os.listdir(manifest_dir))
+
         # Run g2-sweep on immutable manifest_dir
         sweep_cmd = [str(probe_bin), "g2-sweep", str(manifest_dir)]
         if has_denied:
@@ -1067,7 +1623,16 @@ def run_g2_fs_experiment(
                 summary=f"g2-sweep failed on {fs_type} (exit {rc_sweep})",
                 observations={"stderr": err_sweep.strip(), "stdout": out_sweep.strip()[:1000]},
             )
-        sweep_data = json.loads(out_sweep)
+        try:
+            sweep_data = json.loads(out_sweep)
+        except json.JSONDecodeError as exc:
+            return ExperimentResult(
+                gate="G2",
+                experiment=exp_name,
+                verdict="ERROR",
+                summary=f"g2-sweep emitted invalid JSON on {fs_type}: {exc}",
+                observations={"stderr": err_sweep.strip(), "stdout": out_sweep.strip()[:1000]},
+            )
 
         # Run g2-vanish after-bulk: unlink v_05.bin after bulk, before getattrlistat/fstatat
         vanish_target_1 = "v_05.bin"
@@ -1111,42 +1676,33 @@ def run_g2_fs_experiment(
             except OSError:
                 pass
 
-    # Evaluate against independent manifest oracle
+    # Evaluate against independent manifest oracle + captured on-disk directory contents
     failures: list[str] = []
     notes: list[str] = []
-    expected_names = set(manifest.keys())
+    logical_manifest_names = set(manifest.keys())
+    expected_on_disk_names, appledouble_sidecars, pop_failures = classify_populated_dir(
+        populated_dir_names,
+        logical_manifest_names,
+        allow_appledouble=(fs_key == "exfat"),
+    )
+    failures.extend(pop_failures)
+    if appledouble_sidecars:
+        notes.append(f"captured {len(appledouble_sidecars)} AppleDouble ._* sidecar(s) on {fs_type}")
+
+    vol_caps = sweep_data.get("vol_caps")
+    if not isinstance(vol_caps, dict) or vol_caps.get("status") != "ok":
+        failures.append(f"vol_caps query failed or returned non-ok status: {vol_caps}")
+    expected_fsid_pair = parse_fstatfs_fsid(vol.fstatfs_info)
 
     # A. Buffer-size sweep validation
     bulk_sweep = sweep_data.get("bulk_sweep", [])
-    ok_sizes: list[int] = []
-    erange_sizes: list[int] = []
-    multibatch_seen = False
-    for row in bulk_sweep:
-        sz = row["buf_size"]
-        st = row["status"]
-        if st == "errno" and row["errno"] == errno_mod.ERANGE:
-            erange_sizes.append(sz)
-        elif st == "ok":
-            ok_sizes.append(sz)
-            if row["batches"] > 1:
-                multibatch_seen = True
-            got_names = set(row.get("names", []))
-            if row["entry_count"] != len(expected_names) or row["unique_names"] != len(expected_names):
-                failures.append(
-                    f"bulk_sweep buf={sz}: count={row['entry_count']} unique={row['unique_names']} "
-                    f"!= manifest {len(expected_names)}"
-                )
-            elif got_names != expected_names:
-                failures.append(f"bulk_sweep buf={sz}: name set mismatch vs manifest")
-        else:
-            failures.append(f"bulk_sweep buf={sz}: unexpected status={st} errno={row['errno']}")
-
-    if 16 not in erange_sizes or 24 not in erange_sizes:
-        failures.append(f"bulk_sweep: expected ERANGE at 16/24 B, got erange_sizes={erange_sizes}")
-    if 65536 not in ok_sizes or 1048576 not in ok_sizes:
-        failures.append(f"bulk_sweep: expected ok at 64 KiB and 1 MiB, got ok_sizes={ok_sizes}")
-    if not multibatch_seen:
-        failures.append("bulk_sweep: no buffer size exercised multi-batch (>1) enumeration")
+    bulk_failures, bulk_notes, bulk_summary = evaluate_g2_bulk_sweep(
+        bulk_sweep, expected_on_disk_names, fs_key=fs_key
+    )
+    failures.extend(bulk_failures)
+    notes.extend(bulk_notes)
+    erange_sizes = bulk_summary["erange_sizes"]
+    ok_sizes = bulk_summary["ok_sizes"]
 
     single_sweep = sweep_data.get("single_sweep", [])
     single_trunc_sizes: list[int] = []
@@ -1188,6 +1744,10 @@ def run_g2_fs_experiment(
     # B. Individual & combined mask sweep validation
     mask_sweep = sweep_data.get("mask_sweep", [])
     mask_mismatches: list[str] = []
+    known_pack_inval_anomalies: list[dict[str, Any]] = []
+    default_rows_by_mask: dict[str, dict[str, Any]] = {
+        row["mask"]: row for row in mask_sweep if row.get("layout") == "default"
+    }
     for row in mask_sweep:
         if row["bulk_status"] != "ok":
             failures.append(
@@ -1195,11 +1755,15 @@ def run_g2_fs_experiment(
                 f"errno={row['bulk_errno']}"
             )
             continue
-        if row["bulk_entries"] != len(expected_names) or row.get("unique_names") != len(expected_names):
+        if (
+            row["bulk_entries"] != len(expected_on_disk_names)
+            or row.get("unique_names") != len(expected_on_disk_names)
+        ):
             failures.append(
                 f"mask {row['mask']} ({row['layout']}): bulk_entries={row['bulk_entries']} "
-                f"unique_names={row.get('unique_names')} != {len(expected_names)}"
+                f"unique_names={row.get('unique_names')} != {len(expected_on_disk_names)}"
             )
+        default_row = default_rows_by_mask.get(row["mask"])
         for cls in ("reg", "dir", "lnk"):
             rep = row.get(cls)
             if rep is None:
@@ -1215,101 +1779,73 @@ def run_g2_fs_experiment(
                         f"{row['mask']}({row['layout']},{cls}): bulk_ret={rep.get('bulk_ret')} "
                         f"single_ret={rep.get('single_ret')}"
                     )
-                if row["layout"] == "pack_inval" and rep.get("default_vs_pack_inval_match") is not True:
-                    failures.append(
-                        f"mask {row['mask']} ({cls}): default vs pack_inval decoded mismatch"
+                if row["layout"] == "pack_inval":
+                    pi_failures, pi_anomalies = evaluate_g2_pack_inval_pair(
+                        row["mask"],
+                        cls,
+                        default_row.get(cls) if default_row else None,
+                        rep,
+                        fs_key=fs_key,
+                        vol_caps=vol_caps,
+                        expected_fsid_pair=expected_fsid_pair,
                     )
+                    failures.extend(pi_failures)
+                    known_pack_inval_anomalies.extend(pi_anomalies)
 
     if mask_mismatches:
         notes.append(f"mask bulk-vs-single differences ({len(mask_mismatches)}): {mask_mismatches[:5]}")
         if fs_key == "apfs":
             failures.append(f"APFS mask bulk-vs-single mismatches: {mask_mismatches[:5]}")
+    if known_pack_inval_anomalies:
+        notes.append(
+            f"recorded {len(known_pack_inval_anomalies)} known XNU/FSKit pack_inval anomaly instance(s)"
+        )
 
-    # C. 3-API comparison against independent manifest
+    # Verify paired real-identity control masks return real mount identity in default layout.
+    if expected_fsid_pair is not None:
+        rfsid_row = default_rows_by_mask.get("ext_realfsid_with_cmn_fsid")
+        if rfsid_row and rfsid_row.get("reg") and rfsid_row["reg"].get("status") == "ok":
+            got_rfsid = (rfsid_row["reg"].get("bulk_vals") or {}).get("realfsid")
+            if got_rfsid != [expected_fsid_pair[0], expected_fsid_pair[1]]:
+                failures.append(
+                    f"ext_realfsid_with_cmn_fsid (default, reg): expected realfsid="
+                    f"{list(expected_fsid_pair)}, got {got_rfsid!r}"
+                )
+        rdev_row = default_rows_by_mask.get("ext_realdevid_with_cmn_devid")
+        if rdev_row and rdev_row.get("reg") and rdev_row["reg"].get("status") == "ok":
+            got_rdev = (rdev_row["reg"].get("bulk_vals") or {}).get("realdevid")
+            if got_rdev != expected_fsid_pair[0]:
+                failures.append(
+                    f"ext_realdevid_with_cmn_devid (default, reg): expected realdevid="
+                    f"{expected_fsid_pair[0]}, got {got_rdev!r}"
+                )
+
+    # C. 3-API comparison against independent manifest + captured on-disk directory
     entries = sweep_data.get("entries", [])
-    seen_names: list[str] = []
-    by_name: dict[str, dict[str, Any]] = {}
-    objtype_map = {1: "reg", 2: "dir", 5: "lnk"}
-    alloc_diffs = 0
-    for ent in entries:
-        nm = ent["name"]
-        seen_names.append(nm)
-        by_name[nm] = ent
-
-    if len(seen_names) != len(set(seen_names)):
-        failures.append("3-API bulk entries contained duplicate names")
-    if set(seen_names) != expected_names:
-        failures.append(
-            f"3-API entry set mismatch: missing={sorted(expected_names - set(seen_names))} "
-            f"extra={sorted(set(seen_names) - expected_names)}"
-        )
-
-    unique_fileids: set[int] = set()
-    non_apfs_single_diffs = 0
-    for nm, exp in manifest.items():
-        ent = by_name.get(nm)
-        if ent is None:
-            continue
-        b = ent["bulk"]
-        f = ent["fstatat"]
-        if f.get("errno") != 0:
-            failures.append(f"entry {nm}: fstatat errno={f.get('errno')}")
-            continue
-        if ent["single_status"] != "ok":
-            failures.append(f"entry {nm}: single_status={ent['single_status']} errno={ent['single_errno']}")
-        if not ent["bulk_single_match"]:
-            if fs_key == "apfs":
-                failures.append(f"entry {nm}: bulk vs single decoded mismatch on APFS")
-            else:
-                non_apfs_single_diffs += 1
-
-        got_bulk_type = objtype_map.get(b.get("objtype"))
-        if got_bulk_type != exp["type"] or f.get("type") != exp["type"]:
-            failures.append(
-                f"entry {nm}: type mismatch manifest={exp['type']} bulk={got_bulk_type} "
-                f"fstatat={f.get('type')}"
-            )
-        if b.get("fileid") is None or b.get("fileid") == 0:
-            failures.append(f"entry {nm}: fileid missing or zero ({b.get('fileid')})")
-        elif b.get("fileid") != f.get("st_ino"):
-            failures.append(f"entry {nm}: fileid {b.get('fileid')} != st_ino {f.get('st_ino')}")
-        else:
-            unique_fileids.add(int(b["fileid"]))
-
-        if exp["type"] == "reg":
-            if b.get("totalsize") != exp["size"] or f.get("st_size") != exp["size"]:
-                failures.append(
-                    f"entry {nm}: size mismatch manifest={exp['size']} bulk={b.get('totalsize')} "
-                    f"fstatat={f.get('st_size')}"
-                )
-            if b.get("linkcount") is not None and b.get("linkcount") != f.get("st_nlink"):
-                failures.append(
-                    f"entry {nm}: linkcount {b.get('linkcount')} != st_nlink {f.get('st_nlink')}"
-                )
-            if b.get("allocsize") is not None and b.get("allocsize") != f.get("st_blocks_bytes"):
-                alloc_diffs += 1
-        elif exp["type"] == "dir":
-            if b.get("ret", {}).get("file") != "0x00000000":
-                failures.append(f"dir {nm}: unexpected fileattr returned mask {b.get('ret', {}).get('file')}")
-
-    expected_distinct_ids = len(manifest) - (1 if has_hardlinks else 0)
-    if len(unique_fileids) != expected_distinct_ids:
-        failures.append(
-            f"distinct fileid count {len(unique_fileids)} != expected {expected_distinct_ids}"
-        )
-    if non_apfs_single_diffs:
-        notes.append(f"non-APFS 3-API bulk_single_match=False count: {non_apfs_single_diffs}")
-
-    if has_hardlinks and "hl_a.bin" in by_name and "hl_b.bin" in by_name:
-        id_a = by_name["hl_a.bin"]["bulk"].get("fileid")
-        id_b = by_name["hl_b.bin"]["bulk"].get("fileid")
-        lc_a = by_name["hl_a.bin"]["bulk"].get("linkcount")
-        if id_a != id_b or lc_a != 2:
-            failures.append(f"hardlink check failed: id_a={id_a} id_b={id_b} linkcount={lc_a}")
+    ent_failures, ent_notes, ephemeral_zero_byte_fileids, alloc_diffs = evaluate_g2_entries_identity(
+        entries,
+        manifest,
+        expected_on_disk_names,
+        appledouble_sidecars,
+        fs_key=fs_key,
+        vol_caps=vol_caps,
+        has_hardlinks=has_hardlinks,
+    )
+    failures.extend(ent_failures)
+    notes.extend(ent_notes)
 
     reopen_stable = sweep_data.get("reopen_id_stable")
-    if fs_key in {"apfs", "hfsj"} and reopen_stable is not True:
-        failures.append(f"reopen_id_stable={reopen_stable} on {fs_type}")
+    reopen_nonempty_stable = sweep_data.get("reopen_nonempty_id_stable")
+    pid_state = (vol_caps or {}).get("persistent_object_ids_state", "unknown")
+    if pid_state == "valid_supported":
+        if reopen_stable is not True:
+            failures.append(f"reopen_id_stable={reopen_stable} on {fs_type}")
+    else:
+        if reopen_nonempty_stable is not True:
+            failures.append(
+                f"reopen_nonempty_id_stable={reopen_nonempty_stable} on {fs_type} "
+                f"(persistent_object_ids_state={pid_state})"
+            )
 
     # D. Denied entry validation (APFS & HFS+J)
     denied = sweep_data.get("denied")
@@ -1378,19 +1914,24 @@ def run_g2_fs_experiment(
         "mount_line": vol.mount_line,
         "fstatfs": vol.fstatfs_info,
         "manifest_count": len(manifest),
+        "populated_dir_count": len(expected_on_disk_names),
+        "appledouble_sidecars": appledouble_sidecars,
         "symlink_supported": symlink_supported,
         "symlink_error": symlink_error,
-        "vol_caps": sweep_data.get("vol_caps"),
-        "bulk_sweep": [
-            {k: v for k, v in row.items() if k != "names"} for row in bulk_sweep
-        ],
+        "vol_caps": vol_caps,
+        "rep_names": sweep_data.get("rep_names"),
+        "bulk_sweep_summary": bulk_summary,
+        "bulk_sweep": bulk_sweep,
         "single_sweep": single_sweep,
         "mask_sweep": mask_sweep,
+        "known_xnu_pack_inval_anomalies": known_pack_inval_anomalies,
+        "ephemeral_zero_byte_fileids": ephemeral_zero_byte_fileids,
         "reopen_id_stable": reopen_stable,
+        "reopen_nonempty_id_stable": reopen_nonempty_stable,
         "denied": denied,
         "vanish_after_bulk": {"ready": v1_ready, "target": vanish_target_1, "data": v1_data},
         "vanish_after_batch1": {"ready": v2_ready, "target": v2_target, "data": v2_data},
-        "sample_entries": entries[:5],
+        "entries": entries,
     }
 
     if failures:
@@ -2324,7 +2865,7 @@ def main() -> int:
                     fs_key="exfat",
                     fs_type="ExFAT",
                     expected_fstype="exfat",
-                    volname="APFSDuG2ExFAT",
+                    volname="APFSDuExFAT",
                     owners=False,
                 )
             )

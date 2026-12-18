@@ -150,11 +150,62 @@ std::string json_mask_obj(const attribute_set_t& m) {
     );
 }
 
-bool full_records_match(
-    const DecodedAttrRecord& a,
-    const DecodedAttrRecord& b,
-    bool ignore_objtype = false
-) {
+std::string json_opt_fsid(const std::optional<fsid_t>& val) {
+    if (!val.has_value()) {
+        return "null";
+    }
+    return std::format("[{},{}]", val->val[0], val->val[1]);
+}
+
+std::string json_opt_timespec(const std::optional<struct timespec>& val) {
+    if (!val.has_value()) {
+        return "null";
+    }
+    return std::format("[{},{}]", val->tv_sec, val->tv_nsec);
+}
+
+std::string json_decoded_values(const DecodedAttrRecord& r) {
+    return std::format(
+        "{{\"devid\":{},\"fsid\":{},\"objtype\":{},\"chgtime\":{},\"flags\":{},\"fileid\":{},"
+        "\"mountstatus\":{},\"linkcount\":{},\"totalsize\":{},\"allocsize\":{},\"datalength\":{},"
+        "\"dataallocsize\":{},\"rsrclength\":{},\"rsrcallocsize\":{},\"privatesize\":{},"
+        "\"nofirmlinkpath\":{},\"realdevid\":{},\"realfsid\":{},\"cloneid\":{},\"ext_flags\":{},"
+        "\"clone_refcnt\":{},\"entry_error\":{}}}",
+        json_opt_num(r.devid),
+        json_opt_fsid(r.fsid),
+        json_opt_num(r.objtype),
+        json_opt_timespec(r.chgtime),
+        json_opt_num(r.flags),
+        json_opt_num(r.fileid),
+        json_opt_num(r.mountstatus),
+        json_opt_num(r.linkcount),
+        json_opt_num(r.totalsize),
+        json_opt_num(r.allocsize),
+        json_opt_num(r.datalength),
+        json_opt_num(r.dataallocsize),
+        json_opt_num(r.rsrclength),
+        json_opt_num(r.rsrcallocsize),
+        json_opt_num(r.privatesize),
+        json_opt_str(r.nofirmlinkpath),
+        json_opt_num(r.realdevid),
+        json_opt_fsid(r.realfsid),
+        json_opt_num(r.cloneid),
+        json_opt_num(r.ext_flags),
+        json_opt_num(r.clone_refcnt),
+        json_opt_num(r.entry_error)
+    );
+}
+
+bool is_appledouble_name(std::string_view name) noexcept { return name.starts_with("._"); }
+
+const char* cap_state_str(bool valid, bool set) noexcept {
+    if (!valid) {
+        return "unknown";
+    }
+    return set ? "valid_supported" : "valid_unsupported";
+}
+
+bool full_records_match(const DecodedAttrRecord& a, const DecodedAttrRecord& b) {
     const auto ts_eq = [](const std::optional<struct timespec>& x,
                           const std::optional<struct timespec>& y) {
         if (x.has_value() != y.has_value()) {
@@ -176,17 +227,15 @@ bool full_records_match(
                                    || (!a.nofirmlinkpath->empty() && !b.nofirmlinkpath->empty())))
                             : (a.nofirmlinkpath == b.nofirmlinkpath);
 
-    const attrgroup_t cmn_ignore =
-        ATTR_CMN_ERROR | (ignore_objtype ? ATTR_CMN_OBJTYPE : attrgroup_t{0});
     const bool masks_eq =
-        ((a.returned.commonattr & ~cmn_ignore) == (b.returned.commonattr & ~cmn_ignore))
+        ((a.returned.commonattr & ~ATTR_CMN_ERROR) == (b.returned.commonattr & ~ATTR_CMN_ERROR))
         && (a.returned.volattr == b.returned.volattr) && (a.returned.dirattr == b.returned.dirattr)
         && (a.returned.fileattr == b.returned.fileattr)
         && (a.returned.forkattr == b.returned.forkattr);
 
     return masks_eq && (a.entry_error.value_or(0) == b.entry_error.value_or(0))
-           && (a.name == b.name) && (ignore_objtype || a.objtype == b.objtype)
-           && (a.flags == b.flags) && (a.fileid == b.fileid) && (a.mountstatus == b.mountstatus)
+           && (a.name == b.name) && (a.objtype == b.objtype) && (a.flags == b.flags)
+           && (a.fileid == b.fileid) && (a.mountstatus == b.mountstatus)
            && (a.linkcount == b.linkcount) && (a.totalsize == b.totalsize)
            && (a.allocsize == b.allocsize) && (a.privatesize == b.privatesize)
            && (a.realdevid == b.realdevid) && fsid_eq(a.realfsid, b.realfsid)
@@ -316,7 +365,14 @@ BulkEnumResult enumerate_bulk_fresh(
     return res;
 }
 
-std::string query_vol_caps_json(const char* dir_path) {
+std::string query_vol_caps_json(int dir_fd) {
+    struct statfs sfs{};
+    errno = 0;
+    if (::fstatfs(dir_fd, &sfs) != 0) {
+        const int err = errno;
+        return std::format("{{\"status\":\"fstatfs_errno\",\"errno\":{}}}", err);
+    }
+
     struct attrlist req{};
     req.bitmapcount = ATTR_BIT_MAP_COUNT;
     req.reserved    = 0;
@@ -326,7 +382,7 @@ std::string query_vol_caps_json(const char* dir_path) {
     alignas(8) std::array<std::byte, 256> buf{};
     errno = 0;
     if (::getattrlist(
-            dir_path,
+            sfs.f_mntonname,
             &req,
             buf.data(),
             buf.size(),
@@ -334,7 +390,11 @@ std::string query_vol_caps_json(const char* dir_path) {
         )
         != 0) {
         const int err = errno;
-        return std::format("{{\"status\":\"errno\",\"errno\":{}}}", err);
+        return std::format(
+            "{{\"status\":\"errno\",\"mount_point\":{},\"errno\":{}}}",
+            json_escape(sfs.f_mntonname),
+            err
+        );
     }
 
     ByteCursor outer(buf);
@@ -371,20 +431,38 @@ std::string query_vol_caps_json(const char* dir_path) {
         vattrs = *a;
     }
 
-    const bool clone_valid =
-        caps.has_value()
-        && ((caps->valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_CLONE_MAPPING) != 0);
-    const bool clone_set =
-        caps.has_value()
-        && ((caps->capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_CLONE_MAPPING) != 0);
+    const uint32_t valid_fmt = caps.has_value() ? caps->valid[VOL_CAPABILITIES_FORMAT] : 0U;
+    const uint32_t caps_fmt  = caps.has_value() ? caps->capabilities[VOL_CAPABILITIES_FORMAT] : 0U;
+
+    const bool clone_valid        = (valid_fmt & VOL_CAP_FMT_CLONE_MAPPING) != 0;
+    const bool clone_set          = (caps_fmt & VOL_CAP_FMT_CLONE_MAPPING) != 0;
+    const bool pid_valid          = (valid_fmt & VOL_CAP_FMT_PERSISTENTOBJECTIDS) != 0;
+    const bool pid_set            = (caps_fmt & VOL_CAP_FMT_PERSISTENTOBJECTIDS) != 0;
+    const bool hl_valid           = (valid_fmt & VOL_CAP_FMT_HARDLINKS) != 0;
+    const bool hl_set             = (caps_fmt & VOL_CAP_FMT_HARDLINKS) != 0;
     const std::string valid_json  = vattrs.has_value() ? json_mask_obj(vattrs->validattr) : "null";
     const std::string native_json = vattrs.has_value() ? json_mask_obj(vattrs->nativeattr) : "null";
 
     return std::format(
-        "{{\"status\":\"ok\",\"clone_mapping_valid\":{},\"clone_mapping_set\":{},"
+        "{{\"status\":\"ok\",\"mount_point\":{},\"caps_fmt\":\"0x{:08x}\",\"valid_fmt\":\"0x{:08x}"
+        "\","
+        "\"clone_mapping_valid\":{},\"clone_mapping_set\":{},\"clone_mapping_state\":{},"
+        "\"persistent_object_ids_valid\":{},\"persistent_object_ids_set\":{},"
+        "\"persistent_object_ids_state\":{},"
+        "\"hardlinks_valid\":{},\"hardlinks_set\":{},\"hardlinks_state\":{},"
         "\"validattr\":{},\"nativeattr\":{}}}",
+        json_escape(sfs.f_mntonname),
+        caps_fmt,
+        valid_fmt,
         clone_valid ? "true" : "false",
         clone_set ? "true" : "false",
+        json_escape(cap_state_str(clone_valid, clone_set)),
+        pid_valid ? "true" : "false",
+        pid_set ? "true" : "false",
+        json_escape(cap_state_str(pid_valid, pid_set)),
+        hl_valid ? "true" : "false",
+        hl_set ? "true" : "false",
+        json_escape(cap_state_str(hl_valid, hl_set)),
         valid_json,
         native_json
     );
@@ -475,8 +553,17 @@ bool run_g2_probe() {
 }
 
 int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denied_child) {
-    // 1. Volume capabilities
-    const std::string vol_caps_json = query_vol_caps_json(dir_path);
+    // Open directory FD once for mount-root vol_caps, single-object lookups, and denied probes.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX open(2)
+    const UniqueFd dir_fd(::open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!dir_fd.valid()) {
+        const int err = errno;
+        std::println(stderr, "G2_SWEEP FAIL: open({}) failed: errno={}", dir_path, err);
+        return 1;
+    }
+
+    // 1. Volume capabilities (queried on mount root via fstatfs(dir_fd))
+    const std::string vol_caps_json = query_vol_caps_json(dir_fd.get());
 
     // Build canonical minimal, base, and full request masks
     struct attrlist minimal_req{};
@@ -509,20 +596,35 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
     }
 
     std::string rep_reg;
+    std::string rep_reg_fallback;
     std::string rep_dir;
     std::string rep_lnk;
     for (const DecodedAttrRecord& r : full_bulk.entries) {
-        if (!r.name.has_value() || !r.objtype.has_value()) {
+        if (!r.name.has_value() || !r.objtype.has_value() || is_appledouble_name(*r.name)) {
             continue;
         }
-        if (rep_reg.empty() && *r.objtype == VREG) {
-            rep_reg = *r.name;
+        if (*r.objtype == VREG) {
+            if (rep_reg.empty() && r.totalsize.value_or(0) > 0) {
+                rep_reg = *r.name;
+            }
+            if (rep_reg_fallback.empty()) {
+                rep_reg_fallback = *r.name;
+            }
         } else if (rep_dir.empty() && *r.objtype == VDIR) {
             rep_dir = *r.name;
         } else if (rep_lnk.empty() && *r.objtype == VLNK) {
             rep_lnk = *r.name;
         }
     }
+    if (rep_reg.empty()) {
+        rep_reg = rep_reg_fallback;
+    }
+    const std::string rep_names_json = std::format(
+        "{{\"reg\":{},\"dir\":{},\"lnk\":{}}}",
+        rep_reg.empty() ? "null" : json_escape(rep_reg),
+        rep_dir.empty() ? "null" : json_escape(rep_dir),
+        rep_lnk.empty() ? "null" : json_escape(rep_lnk)
+    );
 
     // 3. Buffer-size sweep (16 B through 1 MiB, fresh cursor per trial)
     constexpr std::array<std::size_t, 14> kBufSizes = {
@@ -577,20 +679,12 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
             unique_names.size(),
             br.max_rec_len,
             br.any_non_8b_final_rec_len ? "true" : "false",
-            br.status == "ok" ? names_arr : "[]"
+            names_arr
         );
     }
     bulk_sweep_json += ']';
 
     // Single-object getattrlistat buffer-size sweep (with FSOPT_REPORT_FULLSIZE)
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg) -- POSIX open(2)
-    const UniqueFd dir_fd(::open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    if (!dir_fd.valid()) {
-        const int err = errno;
-        std::println(stderr, "G2_SWEEP FAIL: open({}) failed: errno={}", dir_path, err);
-        return 1;
-    }
-
     struct attrlist single_base_req  = base_req;
     single_base_req.commonattr      &= ~ATTR_CMN_ERROR;
     std::string single_sweep_json    = "[";
@@ -617,23 +711,28 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
     struct MaskCase {
         const char* name;
         struct attrlist req;
-        bool needs_objtype_in_pack_inval = false;
     };
 
+    // Include ATTR_CMN_OBJTYPE in individual-mask cases so XNU dispatches
+    // native VNOP_GETATTRLISTBULK rather than falling back to VFS readdirattr().
     const auto make_indiv =
         [](const char* name, attrgroup_t cmn, attrgroup_t dir, attrgroup_t file, attrgroup_t ext) {
             struct attrlist r{};
             r.bitmapcount = ATTR_BIT_MAP_COUNT;
-            r.commonattr  = ATTR_BULK_REQUIRED | ATTR_CMN_ERROR | cmn;
+            r.commonattr  = ATTR_BULK_REQUIRED | ATTR_CMN_ERROR | ATTR_CMN_OBJTYPE | cmn;
             r.dirattr     = dir;
             r.fileattr    = file;
             r.forkattr    = ext;
             return MaskCase{
-                .name                        = name,
-                .req                         = r,
-                .needs_objtype_in_pack_inval = (dir != 0 || file != 0),
+                .name = name,
+                .req  = r,
             };
         };
+
+    struct attrlist realdevid_no_objtype_req{};
+    realdevid_no_objtype_req.bitmapcount = ATTR_BIT_MAP_COUNT;
+    realdevid_no_objtype_req.commonattr  = ATTR_BULK_REQUIRED | ATTR_CMN_ERROR;
+    realdevid_no_objtype_req.forkattr    = ATTR_CMNEXT_REALDEVID;
 
     const std::vector<MaskCase> mask_cases = {
         {.name = "combined_minimal", .req = minimal_req},
@@ -656,7 +755,10 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
         make_indiv("ext_privatesize", 0, 0, 0, ATTR_CMNEXT_PRIVATESIZE),
         make_indiv("ext_nofirmlinkpath", 0, 0, 0, ATTR_CMNEXT_NOFIRMLINKPATH),
         make_indiv("ext_realdevid", 0, 0, 0, ATTR_CMNEXT_REALDEVID),
+        make_indiv("ext_realdevid_with_cmn_devid", ATTR_CMN_DEVID, 0, 0, ATTR_CMNEXT_REALDEVID),
+        {.name = "ext_realdevid_no_objtype", .req = realdevid_no_objtype_req},
         make_indiv("ext_realfsid", 0, 0, 0, ATTR_CMNEXT_REALFSID),
+        make_indiv("ext_realfsid_with_cmn_fsid", ATTR_CMN_FSID, 0, 0, ATTR_CMNEXT_REALFSID),
         make_indiv("ext_cloneid", 0, 0, 0, ATTR_CMNEXT_CLONEID),
         make_indiv("ext_ext_flags", 0, 0, 0, ATTR_CMNEXT_EXT_FLAGS),
         make_indiv("ext_clone_refcnt", 0, 0, 0, ATTR_CMNEXT_CLONE_REFCNT),
@@ -672,12 +774,9 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
             }
             first_m = false;
 
-            struct attrlist bulk_r = mc.req;
-            if (pack_inval && mc.needs_objtype_in_pack_inval) {
-                bulk_r.commonattr |= ATTR_CMN_OBJTYPE;
-            }
-            struct attrlist single_r  = bulk_r;
-            single_r.commonattr      &= ~ATTR_CMN_ERROR;
+            const struct attrlist bulk_r  = mc.req;
+            struct attrlist single_r      = bulk_r;
+            single_r.commonattr          &= ~ATTR_CMN_ERROR;
 
             const BulkEnumResult br =
                 enumerate_bulk_fresh(dir_path, bulk_r, pack_inval, kAttrBufSize);
@@ -719,21 +818,19 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
                 if (pack_inval) {
                     const auto dit = default_by_name.find(rep_name);
                     if (dit != default_by_name.end()) {
-                        const bool def_vs_inv = full_records_match(
-                            dit->second,
-                            it->second,
-                            mc.needs_objtype_in_pack_inval
-                        );
-                        layout_cmp = def_vs_inv ? "true" : "false";
+                        const bool def_vs_inv = full_records_match(dit->second, it->second);
+                        layout_cmp            = def_vs_inv ? "true" : "false";
                     } else {
                         layout_cmp = "false";
                     }
                 }
                 return std::format(
-                    "{{\"status\":\"ok\",\"bulk_ret\":{},\"single_ret\":{},\"match\":{},"
-                    "\"default_vs_pack_inval_match\":{}}}",
+                    "{{\"status\":\"ok\",\"bulk_ret\":{},\"single_ret\":{},\"bulk_vals\":{},"
+                    "\"single_vals\":{},\"match\":{},\"default_vs_pack_inval_match\":{}}}",
                     json_mask_obj(it->second.returned),
                     json_mask_obj(sr.record->returned),
+                    json_decoded_values(it->second),
+                    json_decoded_values(*sr.record),
                     match ? "true" : "false",
                     layout_cmp
                 );
@@ -762,6 +859,7 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
 
     std::string entries_json = "[";
     std::map<std::string, std::optional<uint64_t>> pass1_fileids;
+    std::set<std::string> pass1_zero_byte_regs;
     for (std::size_t idx = 0; idx < full_bulk.entries.size(); ++idx) {
         if (idx > 0) {
             entries_json += ',';
@@ -769,6 +867,10 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
         const DecodedAttrRecord& br = full_bulk.entries[idx];
         const std::string nm        = br.name.value_or("");
         pass1_fileids[nm]           = br.fileid;
+        if (br.objtype.has_value() && *br.objtype == VREG && br.totalsize.has_value()
+            && *br.totalsize == 0) {
+            pass1_zero_byte_regs.insert(nm);
+        }
 
         const SingleAtResult sr =
             query_single_at(dir_fd.get(), nm.c_str(), full_single_req, false, kAttrBufSize);
@@ -796,16 +898,20 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
                 : std::format("{{\"errno\":{}}}", st_err);
 
         entries_json += std::format(
-            "{{\"name\":{},\"bulk\":{{\"ret\":{},\"objtype\":{},\"flags\":{},\"fileid\":{},"
-            "\"linkcount\":{},\"totalsize\":{},\"allocsize\":{},\"datalength\":{},"
-            "\"dataallocsize\":{},\"rsrclength\":{},\"rsrcallocsize\":{},\"privatesize\":{},"
-            "\"nofirmlinkpath\":{},\"realdevid\":{},\"cloneid\":{},\"ext_flags\":{},"
-            "\"clone_refcnt\":{},\"entry_error\":{}}},"
+            "{{\"name\":{},\"bulk\":{{\"ret\":{},\"devid\":{},\"fsid\":{},\"objtype\":{},"
+            "\"chgtime\":{},\"flags\":{},\"fileid\":{},\"linkcount\":{},\"totalsize\":{},"
+            "\"allocsize\":{},\"datalength\":{},\"dataallocsize\":{},\"rsrclength\":{},"
+            "\"rsrcallocsize\":{},\"privatesize\":{},\"nofirmlinkpath\":{},\"realdevid\":{},"
+            "\"realfsid\":{},\"cloneid\":{},\"ext_flags\":{},\"clone_refcnt\":{},\"entry_error\":{}"
+            "}},"
             "\"single_status\":{},\"single_errno\":{},\"bulk_single_match\":{},"
             "\"fstatat\":{}}}",
             json_escape(nm),
             json_mask_obj(br.returned),
+            json_opt_num(br.devid),
+            json_opt_fsid(br.fsid),
             json_opt_num(br.objtype),
+            json_opt_timespec(br.chgtime),
             json_opt_num(br.flags),
             json_opt_num(br.fileid),
             json_opt_num(br.linkcount),
@@ -818,6 +924,7 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
             json_opt_num(br.privatesize),
             json_opt_str(br.nofirmlinkpath),
             json_opt_num(br.realdevid),
+            json_opt_fsid(br.realfsid),
             json_opt_num(br.cloneid),
             json_opt_num(br.ext_flags),
             json_opt_num(br.clone_refcnt),
@@ -830,23 +937,38 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
     }
     entries_json += ']';
 
-    // 6. Reopen fresh FD and verify fileid stability (and no duplicates/omissions)
+    // 6. Reopen fresh FD and verify fileid stability (all entries and non-empty subset)
     const BulkEnumResult reopen_bulk =
         enumerate_bulk_fresh(dir_path, minimal_req, false, kAttrBufSize);
     bool reopen_id_stable =
         (reopen_bulk.status == "ok") && (reopen_bulk.entries.size() == pass1_fileids.size());
-    if (reopen_id_stable) {
+    bool reopen_nonempty_id_stable =
+        (reopen_bulk.status == "ok") && (reopen_bulk.entries.size() == pass1_fileids.size());
+    if (reopen_bulk.status == "ok" && reopen_bulk.entries.size() == pass1_fileids.size()) {
         std::set<std::string> seen_reopen;
         for (const DecodedAttrRecord& r : reopen_bulk.entries) {
             const std::string nm = r.name.value_or("");
             if (!seen_reopen.insert(nm).second) {
-                reopen_id_stable = false;
+                reopen_id_stable          = false;
+                reopen_nonempty_id_stable = false;
                 break;
             }
             const auto it = pass1_fileids.find(nm);
-            if (it == pass1_fileids.end() || it->second != r.fileid) {
-                reopen_id_stable = false;
+            if (it == pass1_fileids.end()) {
+                reopen_id_stable          = false;
+                reopen_nonempty_id_stable = false;
                 break;
+            }
+            if (!r.fileid.has_value() || *r.fileid == 0) {
+                reopen_id_stable          = false;
+                reopen_nonempty_id_stable = false;
+                break;
+            }
+            if (it->second != r.fileid) {
+                reopen_id_stable = false;
+                if (!pass1_zero_byte_regs.contains(nm)) {
+                    reopen_nonempty_id_stable = false;
+                }
             }
         }
     }
@@ -883,14 +1005,17 @@ int run_g2_sweep(const char* dir_path, const char* denied_dir, const char* denie
     }
 
     std::println(
-        "{{\"vol_caps\":{},\"bulk_sweep\":{},\"single_sweep\":{},\"mask_sweep\":{},"
-        "\"entries\":{},\"reopen_id_stable\":{},\"denied\":{}}}",
+        "{{\"vol_caps\":{},\"rep_names\":{},\"bulk_sweep\":{},\"single_sweep\":{},\"mask_sweep\":{}"
+        ","
+        "\"entries\":{},\"reopen_id_stable\":{},\"reopen_nonempty_id_stable\":{},\"denied\":{}}}",
         vol_caps_json,
+        rep_names_json,
         bulk_sweep_json,
         single_sweep_json,
         mask_sweep_json,
         entries_json,
         reopen_id_stable ? "true" : "false",
+        reopen_nonempty_id_stable ? "true" : "false",
         denied_json
     );
     return 0;
